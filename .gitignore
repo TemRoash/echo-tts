@@ -27,4 +27,5 @@ phrases.json
 .pyinstaller/
 
 *.zip
+Start Echo.app/
 
