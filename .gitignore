@@ -25,3 +25,6 @@ dist/
 phrases.json
 
 .pyinstaller/
+
+*.zip
+
