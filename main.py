@@ -79,9 +79,21 @@ class Api:
         self._window: webview.Window | None = None
         self._is_visible = True
 
+        # Постоянный event loop для переиспользования TCP/TLS-соединений Edge-TTS
+        self._tts_loop = asyncio.new_event_loop()
+        self.engine.register_persistent_loop(self._tts_loop)
+        threading.Thread(
+            target=self._run_tts_loop,
+            daemon=True,
+        ).start()
+
         # Неблокирующие коллбэки обновления интерфейса
         self.engine.on_speaking_start = self._on_start
         self.engine.on_speaking_done  = self._on_done
+
+    def _run_tts_loop(self):
+        asyncio.set_event_loop(self._tts_loop)
+        self._tts_loop.run_forever()
 
     def _safe_eval_js(self, script: str):
         win = self.window or self._window
@@ -129,34 +141,33 @@ class Api:
         if not text or not str(text).strip():
             return {"status": "empty_text"}
 
-        def _worker():
+        # Немедленно прерываем предыдущее воспроизведение (Barge-in) до запуска нового потока
+        session_id = self.engine.begin_session()
+
+        async def _worker_coro():
             try:
-                print(f"[DEBUG TTS] Starting synthesis for: '{text}' with voice {voice}")
-                asyncio.run(
-                    self.engine.synthesize_and_play(
-                        text=str(text),
-                        voice=str(voice),
-                        rate=rate,
-                        pitch=pitch,
-                        hp_vol=hp_vol,
-                        bh_vol=bh_vol,
-                        translate=translate,
-                    )
+                print(f"[DEBUG TTS] Starting synthesis session #{session_id} for: '{text}' with voice {voice}")
+                await self.engine.synthesize_and_play(
+                    text=str(text),
+                    voice=str(voice),
+                    rate=rate,
+                    pitch=pitch,
+                    hp_vol=hp_vol,
+                    bh_vol=bh_vol,
+                    translate=translate,
+                    session_id=session_id,
                 )
-                print("[DEBUG TTS] Playback finished successfully.")
-            except Exception as e:
-                print("[ERROR TTS Worker] Exception during speech playback:")
+                print(f"[DEBUG TTS] Session #{session_id} finished.")
+            except Exception:
+                print(f"[ERROR TTS Worker] Exception in session #{session_id}:")
                 traceback.print_exc()
             finally:
-                win = getattr(self, "window", None) or getattr(self, "_window", None)
-                if win:
-                    try:
-                        win.evaluate_js("if (window.setPlayingState) setPlayingState(false);")
-                    except Exception:
-                        pass
+                # Сбрасываем кнопку только если эта сессия не была вытеснена новым вызовом speak()
+                if session_id == self.engine.session_id:
+                    self._on_done()
 
-        threading.Thread(target=_worker, daemon=True).start()
-        return {"status": "started"}
+        asyncio.run_coroutine_threadsafe(_worker_coro(), self._tts_loop)
+        return {"status": "started", "session_id": session_id}
 
     def stop(self):
         print("[DEBUG API] stop called")
@@ -214,6 +225,7 @@ class Api:
             import time
             time.sleep(0.04)
             self.engine.stop()
+            time.sleep(0.08)
             win = self.window or self._window
             if win:
                 try:

@@ -1,23 +1,61 @@
 """
-engine.py — Аудио-ядро приложения «Эхо»:
-- Синтез речи: чистые облачные мультиязычные голоса Edge-TTS (Andrew, Brian, Ava, Emma)
-- Параллельный вывод без взаимной блокировки через независимые OutputStream (наушники + BlackHole 2ch)
-- Синхронный перевод: каждый голос озвучивает переведенный английский текст своим голосом
+engine.py — Аудио-ядро приложения «Эхо» (Production Streaming TTS):
+- Иерархический адаптивный чанкинг (_split_text): целые короткие фразы <200 симв., быстрый 1-й чанк <=115 на длинных текстах
+- TTFA-first + Ordered Prefetch Pipeline: приоритет 1-го чанка (обязателен к старту), затем предзагрузка (Semaphore(1), 180 мс)
+- Переиспользование IPv4 TCP/TLS-коннектора aiohttp (ReusableTCPConnector) и дедупликация одинаковых чанков
+- Callback-вывод sounddevice.OutputStream: плавный 20 мс fade-out при Stop/Barge-in (без abort), 200 мс тишины в конце,
+  авто-закрытие после 9 с простоя и проверка переключения устройства вывода (sd.default.device[1])
+- Запись подробных таймингов и ошибок в ~/Library/Application Support/Echo/echo.log
 """
 
 import asyncio
+from collections import deque
+from datetime import datetime
+import io
 import os
 import re
+import socket
 import tempfile
 import threading
 import time
 from typing import Callable
 
+import aiohttp
+import edge_tts
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
-import edge_tts
 from deep_translator import GoogleTranslator, MyMemoryTranslator
+
+# ---------------------------------------------------------------------------
+# Логирование в файл ~/Library/Application Support/Echo/echo.log
+# ---------------------------------------------------------------------------
+
+_LOG_DIR = os.path.expanduser("~/Library/Application Support/Echo")
+_LOG_PATH = os.path.join(_LOG_DIR, "echo.log")
+_LOG_LOCK = threading.Lock()
+_LOG_FILE = None
+
+try:
+    os.makedirs(_LOG_DIR, exist_ok=True)
+    _LOG_FILE = open(_LOG_PATH, "w", encoding="utf-8", buffering=1)
+except Exception:
+    _LOG_FILE = None
+
+
+def _log(msg: str):
+    """Пишет лог с миллисекундами в stdout и в echo.log с немедленным сбросом на диск."""
+    ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    line = f"[{ts}] {msg}"
+    with _LOG_LOCK:
+        print(line, flush=True)
+        if _LOG_FILE is not None:
+            try:
+                _LOG_FILE.write(line + "\n")
+                _LOG_FILE.flush()
+            except Exception:
+                pass
+
 
 # ---------------------------------------------------------------------------
 # Нормализатор сленга
@@ -39,9 +77,9 @@ SLANG: dict[str, str] = {
 }
 
 
-def _normalize(text: str) -> str:
-    """Заменяет частые сокращения на полные слова."""
-    words = text.split()
+def _normalize_line(line: str) -> str:
+    """Нормализует сленг в пределах одной строки, сохраняя структуру пробелов."""
+    words = line.split()
     normalized = []
     for w in words:
         cleaned = re.sub(r"[^\w]", "", w).lower()
@@ -53,30 +91,420 @@ def _normalize(text: str) -> str:
     return " ".join(normalized)
 
 
+def _normalize(text: str) -> str:
+    """Заменяет частые сокращения на полные слова, сохраняя переносы строк (абзацы)."""
+    lines = text.splitlines()
+    return "\n".join(_normalize_line(line) for line in lines)
+
+
+# ---------------------------------------------------------------------------
+# Умный иерархический чанкинг (_split_text)
+# ---------------------------------------------------------------------------
+
+_DOT_SENTINEL = "\uE000"
+_ABBREV_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"т\.д\.|т\.п\.|т\.е\.|т\.к\.|т\.н\.|т\.о\.|н\.э\.|"
+    r"др\.|пр\.|см\.|рис\.|стр\.|гг?\.|ул\.|руб\.|коп\.|мин\.|сек\.|тыс\.|млн\.|млрд\.|"
+    r"Mr\.|Mrs\.|Ms\.|Dr\.|Prof\.|Sr\.|Jr\.|St\.|vs\.|etc\.|e\.g\.|i\.e\."
+    r")",
+    re.IGNORECASE,
+)
+_CLAUSE_PUNCT_RE = re.compile(r"(?<!\d)[,:](?!\d)|[,:](?=\s|$)|[—–]|(?<=\s)-(?=\s)")
+
+SHORT_PHRASE_WHOLE_LIMIT = 200
+FIRST_CHUNK_LIMIT = 75
+NEXT_CHUNK_LIMIT = 200
+SHORT_MERGE_LIMIT = 145
+
+
+def _has_speakable_chars(text: str) -> bool:
+    """Проверяет наличие хотя бы одной буквы или цифры (фильтрует эмодзи и голую пунктуацию)."""
+    return any(ch.isalnum() for ch in text)
+
+
+def _find_clause_split(text: str, limit: int, min_pos: int = 15) -> int | None:
+    """Находит ближайшую справа границу придаточного/пунктуации в пределах лимита."""
+    window = text[: limit + 1]
+    best = None
+    for m in _CLAUSE_PUNCT_RE.finditer(window):
+        end = m.end()
+        while end < len(window) and window[end] in '"»)]':
+            end += 1
+        if end <= limit and _has_speakable_chars(text[:end]):
+            best = end
+    if best is not None and best >= min_pos:
+        return best
+    return None
+
+
+def _take_head_tail(text: str, limit: int, min_punct_pos: int = 15) -> tuple[str, str]:
+    """Отделяет префикс длиной <= limit по знаку препинания или границе слова."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text, ""
+
+    punct_pos = _find_clause_split(text, limit, min_pos=min_punct_pos)
+    if punct_pos is not None:
+        return text[:punct_pos].strip(), text[punct_pos:].strip()
+
+    space_pos = text.rfind(" ", 0, limit + 1)
+    if space_pos > 0 and _has_speakable_chars(text[:space_pos]):
+        return text[:space_pos].strip(), text[space_pos:].strip()
+
+    return text[:limit].strip(), text[limit:].strip()
+
+
+def _split_long_piece(text: str, limit: int = NEXT_CHUNK_LIMIT) -> list[str]:
+    """Разрезает слишком длинный фрагмент по запятым/двоеточиям/тире или по пробелам."""
+    res: list[str] = []
+    rem = text.strip()
+    min_punct = max(20, limit // 4)
+    while len(rem) > limit:
+        head, tail = _take_head_tail(rem, limit, min_punct_pos=min_punct)
+        if head and _has_speakable_chars(head):
+            res.append(head)
+        if not tail or len(tail) == len(rem):
+            break
+        rem = tail
+    if rem and _has_speakable_chars(rem):
+        res.append(rem)
+    return res
+
+
 def _split_text(text: str) -> list[str]:
-    """Разбивает текст на смысловые фрагменты по знакам завершения мысли."""
-    chunks = re.findall(r'([^.?!;\n]+[.?!;\n]*)', text)
-    result = [c.strip() for c in chunks if c.strip()]
-    return result if result else [text.strip()]
+    """
+    Иерархическое разбиение текста для потокового TTS:
+    - Учитывает абзацы и предложения (. ! ? ; …), защищая числа (3.14) и сокращения (т.д., т.п., Mr., Dr.).
+    - Если весь текст < 200 символов и состоит из 1 предложения — не режется, идёт целым чанком.
+    - Для длинных текстов (200+ символов) 1-й чанк до ~115 символов по естественной границе для быстрого TTFA.
+    - Последующие чанки до 200 символов, короткие соседние предложения объединяются до ~145 символов.
+    - Отфильтровывает пустые фрагменты и строки только из эмодзи/пунктуации.
+    """
+    if not text or not _has_speakable_chars(text):
+        return []
+
+    cleaned_full = re.sub(r"\s+", " ", text).strip()
+    paragraphs = [
+        re.sub(r"[ \t]+", " ", p).strip()
+        for p in re.split(r"\n+", text)
+        if p.strip()
+    ]
+
+    para_sentences: list[list[str]] = []
+    for para in paragraphs:
+        protected = para.replace(_DOT_SENTINEL, ".")
+        protected = re.sub(r"(?<=\d)\.(?=\d)", _DOT_SENTINEL, protected)
+        protected = _ABBREV_RE.sub(
+            lambda m: m.group(0).replace(".", _DOT_SENTINEL), protected
+        )
+        raw_sents = re.findall(r'[^.?!;…]+(?:[.?!;…]+["»)\]]*)?', protected)
+        sents: list[str] = []
+        for s in raw_sents:
+            restored = s.replace(_DOT_SENTINEL, ".").strip()
+            if restored and _has_speakable_chars(restored):
+                sents.append(restored)
+        if sents:
+            para_sentences.append(sents)
+
+    if not para_sentences:
+        return []
+
+    total_sentences = sum(len(ps) for ps in para_sentences)
+
+    # Короткий текст (< 200 символов) из одного предложения идёт целиком без дробления
+    if len(cleaned_full) < SHORT_PHRASE_WHOLE_LIMIT and total_sentences == 1:
+        return [para_sentences[0][0]]
+
+    chunks: list[str] = []
+
+    # Адаптивный 1-й чанк (для длинных текстов 200+ символов — до 75 символов по естественной границе)
+    first_para = para_sentences[0]
+    first_limit = FIRST_CHUNK_LIMIT if len(cleaned_full) >= SHORT_PHRASE_WHOLE_LIMIT else SHORT_PHRASE_WHOLE_LIMIT
+    first_head, first_tail = _take_head_tail(
+        first_para[0], first_limit, min_punct_pos=15
+    )
+    if first_head and _has_speakable_chars(first_head):
+        chunks.append(first_head)
+
+    remaining_first_para = ([first_tail] if first_tail else []) + first_para[1:]
+    grouped_paras = ([remaining_first_para] if remaining_first_para else []) + para_sentences[1:]
+
+    for sents in grouped_paras:
+        expanded: list[str] = []
+        for item in sents:
+            if _has_speakable_chars(item):
+                expanded.extend(_split_long_piece(item, NEXT_CHUNK_LIMIT))
+
+        buf = ""
+        for piece in expanded:
+            if not buf:
+                buf = piece
+            elif len(buf) + 1 + len(piece) <= SHORT_MERGE_LIMIT:
+                buf = f"{buf} {piece}"
+            else:
+                chunks.append(buf)
+                buf = piece
+        if buf:
+            chunks.append(buf)
+
+    return [c for c in chunks if _has_speakable_chars(c)]
 
 
 # ---------------------------------------------------------------------------
-# RAM-кэш чанков и сглаживание микро-щелчков
+# RAM-кэш, обрезка тишины и сглаживание (Micro-Fade)
 # ---------------------------------------------------------------------------
 
+_CACHE_LOCK = threading.Lock()
 _AUDIO_RAM_CACHE: dict[tuple[str, str, str, str], tuple[np.ndarray, int]] = {}
 _CACHE_MAX_SIZE = 100
 
+_TRANSLATE_CACHE: dict[str, str] = {}
+_TRANSLATE_CACHE_MAX_SIZE = 200
+
+
+def _trim_silence(
+    data: np.ndarray, threshold_db: float = -45.0, pad_samples: int = 240
+) -> np.ndarray:
+    """Обрезает техническую тишину MP3 по краям чанка по порогу амплитуды."""
+    if len(data) == 0:
+        return data
+    threshold_amp = 10.0 ** (threshold_db / 20.0)
+    amp = np.abs(data) if data.ndim == 1 else np.max(np.abs(data), axis=1)
+
+    active = np.flatnonzero(amp > threshold_amp)
+    if len(active) == 0:
+        return data[:0]
+
+    start = max(0, int(active[0]) - pad_samples)
+    end = min(len(data), int(active[-1]) + 1 + pad_samples)
+    return np.ascontiguousarray(data[start:end], dtype=np.float32)
+
 
 def _apply_micro_fade(data: np.ndarray, fade_samples: int = 192) -> np.ndarray:
-    """Сглаживает начало и конец аудио (micro-fade), чтобы избежать щелчков на стыках предложений."""
-    if len(data) <= fade_samples * 2:
+    """Сглаживает начало и конец аудио (micro-fade), чтобы избежать щелчков на стыках."""
+    n = len(data)
+    if n <= 1:
         return data
-    fade_in = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
-    fade_out = np.linspace(1.0, 0.0, fade_samples, dtype=np.float32)
-    data[:fade_samples] *= fade_in[:, np.newaxis]
-    data[-fade_samples:] *= fade_out[:, np.newaxis]
-    return data
+    actual_fade = min(fade_samples, n // 2)
+    if actual_fade <= 0:
+        return data
+    out = np.array(data, dtype=np.float32, copy=True)
+    fade_in = np.linspace(0.0, 1.0, actual_fade, dtype=np.float32)
+    fade_out = np.linspace(1.0, 0.0, actual_fade, dtype=np.float32)
+    if out.ndim == 1:
+        out[:actual_fade] *= fade_in
+        out[-actual_fade:] *= fade_out
+    else:
+        out[:actual_fade] *= fade_in[:, np.newaxis]
+        out[-actual_fade:] *= fade_out[:, np.newaxis]
+    return out
+
+
+def _decode_and_process_audio(raw_bytes: bytes) -> tuple[np.ndarray, int]:
+    """Декодирует MP3 из памяти (с fallback на tempfile), обрезает тишину и применяет micro-fade."""
+    try:
+        data, samplerate = sf.read(io.BytesIO(raw_bytes), dtype="float32")
+    except Exception:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
+            tmp_path = tmp.name
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(raw_bytes)
+            data, samplerate = sf.read(tmp_path, dtype="float32")
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+
+    if data.ndim == 1:
+        data = np.column_stack((data, data))
+    else:
+        data = np.ascontiguousarray(data, dtype=np.float32)
+
+    data = _trim_silence(data, threshold_db=-45.0, pad_samples=240)
+    data = _apply_micro_fade(data, fade_samples=192)
+    return data, int(samplerate)
+
+
+# ---------------------------------------------------------------------------
+# Постоянный переиспользуемый TCP/TLS-коннектор для aiohttp / Edge-TTS
+# ---------------------------------------------------------------------------
+
+class _ReusableTCPConnector(aiohttp.TCPConnector):
+    """Сохраняет TCP/TLS keep-alive соединения между вызовами edge_tts.Communicate."""
+
+    async def close(self):
+        # edge_tts.Communicate закрывает ClientSession на каждый чанк; оставляем пул живым
+        return None
+
+    async def force_close(self):
+        await super().close()
+
+
+# ---------------------------------------------------------------------------
+# Callback-канал аудиовывода с плавным 50 мс Hann fade-out (без резкого abort)
+# ---------------------------------------------------------------------------
+
+class _AudioChannel:
+    """Постоянный OutputStream с callback-подачей тишины и 50 мс полукосинусным fade-out (Hann)."""
+
+    def __init__(self, device: int, samplerate: int, name: str):
+        self.device = device
+        self.samplerate = samplerate
+        self.name = name
+        self._lock = threading.Lock()
+        self.chunks: deque[tuple[np.ndarray, threading.Event | None]] = deque()
+        self.pos = 0
+        self.fade_total = max(1, int(samplerate * 0.050))  # 50 мс = 1200 сэмплов при 24 kHz
+        self.active_fade_len = self.fade_total
+        self.fade_remaining = 0
+        self.fading_out = False
+        self.fade_done_event = threading.Event()
+        self.fade_done_event.set()
+        self.last_active_time = time.monotonic()
+        self._closed = False
+
+        t0 = time.time()
+        self.stream = sd.OutputStream(
+            device=device,
+            channels=2,
+            samplerate=samplerate,
+            dtype="float32",
+            callback=self._callback,
+        )
+        self.stream.start()
+        _log(f"[AudioOut] {self.name} OutputStream (dev=#{device}, {samplerate} Hz) открыт за {time.time() - t0:.3f}с")
+
+    def _callback(self, outdata: np.ndarray, frames: int, time_info, status):
+        outdata.fill(0.0)
+        with self._lock:
+            written = 0
+            while written < frames and self.chunks:
+                chunk_arr, done_ev = self.chunks[0]
+                avail = len(chunk_arr) - self.pos
+                if avail <= 0:
+                    self.chunks.popleft()
+                    self.pos = 0
+                    if done_ev is not None:
+                        done_ev.set()
+                    continue
+
+                take = min(avail, frames - written)
+
+                if self.fading_out:
+                    take = min(take, self.fade_remaining)
+                    if take > 0:
+                        # Плавная полукосинусная кривая Hann: 0.5 * (1 + cos(pi * t)), t ∈ [0..1]
+                        done_samples = self.active_fade_len - self.fade_remaining
+                        k = np.arange(done_samples + 1, done_samples + take + 1, dtype=np.float32)
+                        t = k / float(self.active_fade_len)
+                        ramp = (0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
+                        outdata[written : written + take] = (
+                            chunk_arr[self.pos : self.pos + take] * ramp[:, np.newaxis]
+                        )
+                        self.fade_remaining -= take
+                        self.pos += take
+                        written += take
+
+                    if self.pos >= len(chunk_arr):
+                        self.chunks.popleft()
+                        self.pos = 0
+                        if done_ev is not None:
+                            done_ev.set()
+
+                    if self.fade_remaining <= 0:
+                        # Кривая доведена до 0.0: только теперь сбрасываем оставшиеся чанки очереди
+                        self.fading_out = False
+                        self.fade_remaining = 0
+                        for _, ev in self.chunks:
+                            if ev is not None:
+                                ev.set()
+                        self.chunks.clear()
+                        self.pos = 0
+                        self.fade_done_event.set()
+                        break
+                else:
+                    outdata[written : written + take] = chunk_arr[self.pos : self.pos + take]
+                    self.pos += take
+                    written += take
+                    if self.pos >= len(chunk_arr):
+                        self.chunks.popleft()
+                        self.pos = 0
+                        if done_ev is not None:
+                            done_ev.set()
+
+            if self.fading_out and not self.chunks:
+                self.fading_out = False
+                self.fade_remaining = 0
+                self.fade_done_event.set()
+
+            if written > 0 or self.chunks or self.fading_out:
+                self.last_active_time = time.monotonic()
+
+    def enqueue(self, audio_arr: np.ndarray, done_ev: threading.Event | None = None):
+        with self._lock:
+            if self._closed:
+                if done_ev is not None:
+                    done_ev.set()
+                return
+            self.chunks.append((audio_arr, done_ev))
+            self.last_active_time = time.monotonic()
+
+    def trigger_fade_out(self) -> bool:
+        """Запускает 50 мс Hann fade-out; при коротком остатке в буфере затухает ровно до конца."""
+        with self._lock:
+            if self._closed or not self.chunks:
+                self.fading_out = False
+                self.fade_remaining = 0
+                self.fade_done_event.set()
+                return False
+            if self.fading_out and self.fade_remaining > 0:
+                return True
+            total_avail = sum(len(arr) for arr, _ in self.chunks) - self.pos
+            if total_avail <= 0:
+                for _, ev in self.chunks:
+                    if ev is not None:
+                        ev.set()
+                self.chunks.clear()
+                self.pos = 0
+                self.fading_out = False
+                self.fade_remaining = 0
+                self.fade_done_event.set()
+                return False
+            self.active_fade_len = min(self.fade_total, total_avail)
+            self.fade_remaining = self.active_fade_len
+            self.fading_out = True
+            self.fade_done_event.clear()
+            self.last_active_time = time.monotonic()
+            return True
+
+    def wait_fade_done(self, timeout: float = 0.10):
+        self.fade_done_event.wait(timeout=timeout)
+
+    def is_idle_for(self, now: float, idle_seconds: float) -> bool:
+        with self._lock:
+            if self._closed or self.chunks or self.fading_out:
+                return False
+            return (now - self.last_active_time) >= idle_seconds
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for _, ev in self.chunks:
+                if ev is not None:
+                    ev.set()
+            self.chunks.clear()
+            self.fade_done_event.set()
+        try:
+            self.stream.stop()
+            self.stream.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -115,18 +543,42 @@ class AudioEngine:
         self.default_out: str = "default"
 
         if self.bh_device is not None:
-            print(f"[Engine] BlackHole 2ch → #{self.bh_device}")
+            _log(f"[Engine] BlackHole 2ch → #{self.bh_device}, HP → #{self.hp_device}")
         else:
-            print("[Engine] BlackHole 2ch не обнаружен (вывод только в наушники)")
+            _log(f"[Engine] BlackHole 2ch не обнаружен (вывод только в наушники HP → #{self.hp_device})")
 
         # UI Коллбэки
         self.on_speaking_start: Callable | None = None
         self.on_speaking_done: Callable | None = None
 
-        self._active_streams: list[sd.OutputStream] = []
-        self._streams_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._session_id: int = 0
+        self._active_tasks: list[tuple[asyncio.AbstractEventLoop, asyncio.Task]] = []
+        self._active_queues: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
+
+        self._channels_lock = threading.Lock()
+        self._hp_channel: _AudioChannel | None = None
+        self._bh_channel: _AudioChannel | None = None
+        self._idle_timeout = 9.0
+
+        self._persistent_loops: set[asyncio.AbstractEventLoop] = set()
+        self._loop_connectors: dict[asyncio.AbstractEventLoop, _ReusableTCPConnector] = {}
+
         self._synth_lock = AsyncCrossThreadLock()
         self._is_speaking = False
+        self._shutdown = False
+
+        threading.Thread(target=self._idle_watchdog, daemon=True).start()
+
+    @property
+    def session_id(self) -> int:
+        with self._state_lock:
+            return self._session_id
+
+    def register_persistent_loop(self, loop: asyncio.AbstractEventLoop):
+        """Регистрирует постоянный event loop для переиспользования TLS/TCP пула между фразами."""
+        with self._state_lock:
+            self._persistent_loops.add(loop)
 
     def _find_devices(self):
         devices = sd.query_devices()
@@ -138,26 +590,135 @@ class AudioEngine:
                 break
         return hp_idx, bh_idx
 
-    def stop(self):
-        """Немедленно останавливает все активные аудиопотоки."""
-        with self._streams_lock:
-            for s in self._active_streams:
-                try:
-                    s.abort()
-                    s.close()
-                except Exception:
-                    pass
-            self._active_streams.clear()
+    def _idle_watchdog(self):
+        """Закрывает открытые каналы вывода только после 9 секунд тишины."""
+        while not self._shutdown:
+            time.sleep(1.0)
+            if self._is_speaking:
+                continue
+            now = time.monotonic()
+            with self._channels_lock:
+                for attr in ("_hp_channel", "_bh_channel"):
+                    ch = getattr(self, attr)
+                    if ch is not None and ch.is_idle_for(now, self._idle_timeout):
+                        _log(f"[AudioOut] Закрытие {ch.name} по простою ({self._idle_timeout:.0f}с тишины)")
+                        ch.close()
+                        setattr(self, attr, None)
+
+    def _ensure_channels(self, samplerate: int):
+        """Открывает или обновляет постоянные каналы HP и BlackHole (учитывая смену устройства вывода)."""
         try:
-            sd.stop()
+            current_hp = sd.default.device[1]
+            if current_hp is None or current_hp < 0:
+                current_hp = self.hp_device
+        except Exception:
+            current_hp = self.hp_device
+
+        with self._channels_lock:
+            if current_hp is not None and current_hp >= 0:
+                if (
+                    self._hp_channel is None
+                    or self._hp_channel.device != current_hp
+                    or self._hp_channel.samplerate != samplerate
+                ):
+                    if self._hp_channel is not None:
+                        _log(
+                            f"[AudioOut] Смена устройства/частоты HP: "
+                            f"dev #{self._hp_channel.device}->{current_hp}, {self._hp_channel.samplerate}->{samplerate}"
+                        )
+                        self._hp_channel.trigger_fade_out()
+                        self._hp_channel.wait_fade_done(timeout=0.10)
+                        self._hp_channel.close()
+                    self.hp_device = current_hp
+                    self._hp_channel = _AudioChannel(current_hp, samplerate, name="HP")
+
+            if self.bh_device is not None and self.bh_device >= 0:
+                if (
+                    self._bh_channel is None
+                    or self._bh_channel.device != self.bh_device
+                    or self._bh_channel.samplerate != samplerate
+                ):
+                    if self._bh_channel is not None:
+                        self._bh_channel.trigger_fade_out()
+                        self._bh_channel.wait_fade_done(timeout=0.10)
+                        self._bh_channel.close()
+                    self._bh_channel = _AudioChannel(self.bh_device, samplerate, name="BH")
+
+            return self._hp_channel, self._bh_channel
+
+    def _trigger_soft_fade_out(self):
+        """Плавно глушит активный звук за 50 мс (Hann) во всех каналах без abort()."""
+        triggered_channels = []
+        with self._channels_lock:
+            for ch in (self._hp_channel, self._bh_channel):
+                if ch is not None and ch.trigger_fade_out():
+                    triggered_channels.append(ch.name)
+        if triggered_channels:
+            _log(f"[AudioOut] Мягкий fade-out (50 мс Hann) запущен для {', '.join(triggered_channels)}")
+
+    def _register_task(self, sid: int, loop: asyncio.AbstractEventLoop, task: asyncio.Task):
+        with self._state_lock:
+            if sid == self._session_id:
+                self._active_tasks.append((loop, task))
+                return
+        try:
+            if not loop.is_closed():
+                task.cancel()
         except Exception:
             pass
-        self._is_speaking = False
-        if self.on_speaking_done:
+
+    def _register_queue(self, sid: int, loop: asyncio.AbstractEventLoop, q: asyncio.Queue):
+        with self._state_lock:
+            if sid == self._session_id:
+                self._active_queues.append((loop, q))
+
+    def _cancel_session(self, speaking: bool, notify_done: bool) -> int:
+        """Атомарно переключает session_id, плавно глушит звук и отменяет задачи прошлой сессии."""
+        with self._state_lock:
+            self._session_id += 1
+            new_sid = self._session_id
+            self._is_speaking = speaking
+            tasks_to_cancel = list(self._active_tasks)
+            self._active_tasks.clear()
+            queues_to_wake = list(self._active_queues)
+            self._active_queues.clear()
+
+        self._trigger_soft_fade_out()
+
+        for loop, task in tasks_to_cancel:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(task.cancel)
+            except Exception:
+                pass
+
+        for loop, q in queues_to_wake:
+            try:
+                if not loop.is_closed():
+                    def _wake_q(target_q=q):
+                        try:
+                            target_q.put_nowait(None)
+                        except asyncio.QueueFull:
+                            pass
+                    loop.call_soon_threadsafe(_wake_q)
+            except Exception:
+                pass
+
+        if notify_done and self.on_speaking_done:
             try:
                 self.on_speaking_done()
             except Exception:
                 pass
+
+        return new_sid
+
+    def begin_session(self) -> int:
+        """Прерывает прошлую сессию и открывает новую до запуска рабочего потока."""
+        return self._cancel_session(speaking=True, notify_done=False)
+
+    def stop(self, notify_ui: bool = True):
+        """Мягкая остановка воспроизведения (20 мс fade-out) и отмена фоновых загрузок."""
+        self._cancel_session(speaking=False, notify_done=notify_ui)
 
     async def synthesize_and_play(
         self,
@@ -168,48 +729,43 @@ class AudioEngine:
         hp_vol=1.0,
         bh_vol=1.0,
         translate=False,
+        session_id: int | None = None,
     ):
         if not text or not str(text).strip():
             return
 
+        target_text = _normalize(str(text).strip())
+        chunks = _split_text(target_text)
+        if not chunks:
+            if session_id is not None:
+                with self._state_lock:
+                    if session_id == self._session_id:
+                        self._is_speaking = False
+                        should_notify = True
+                    else:
+                        should_notify = False
+                if should_notify and self.on_speaking_done:
+                    try:
+                        self.on_speaking_done()
+                    except Exception:
+                        pass
+            return
+
+        my_session_id = session_id if session_id is not None else self.begin_session()
+        if my_session_id != self.session_id:
+            return
+
         async with self._synth_lock:
-            self._is_speaking = True
+            if my_session_id != self.session_id:
+                return
+
+            with self._state_lock:
+                self._is_speaking = True
+
             t_start = time.time()
+            target_voice = voice if voice else "en-US-AndrewMultilingualNeural"
 
-            target_text = _normalize(str(text).strip())
-            target_voice = voice if voice else "en-US-AndrewMultilingualNeural"  # Сохраняем выбранный голос
-
-            # Перевод без смены голоса
-            if translate:
-                try:
-                    loop = asyncio.get_running_loop()
-
-                    def _do_translate(txt: str) -> str:
-                        try:
-                            res = GoogleTranslator(source="auto", target="en").translate(txt)
-                            if res and res.strip():
-                                return res.strip()
-                        except Exception:
-                            pass
-                        try:
-                            res = MyMemoryTranslator(source="ru-RU", target="en-US").translate(txt)
-                            if res and res.strip():
-                                return res.strip()
-                        except Exception:
-                            pass
-                        return txt
-
-                    translated = await asyncio.wait_for(
-                        loop.run_in_executor(None, _do_translate, target_text),
-                        timeout=4.0,
-                    )
-                    if translated and translated.strip():
-                        target_text = translated.strip()
-                        print(f"[Engine] Translated: «{target_text}» (voice: {target_voice})")
-                except Exception as err:
-                    print(f"[Engine] Translate error: {err}")
-
-            # Форматирование параметров
+            # Форматирование скорости и тона
             try:
                 if isinstance(rate, str) and "%" in rate:
                     r_val = int(re.sub(r"[^\d\-+]", "", rate) or 0)
@@ -229,155 +785,423 @@ class AudioEngine:
             rate_str = f"{'+' if r_val >= 0 else ''}{r_val}%"
             pitch_str = f"{'+' if p_val >= 0 else ''}{p_val}Hz"
 
-            chunks = _split_text(target_text)
-            if not chunks:
-                self._is_speaking = False
-                return
-
-            print(f"[Engine] Запуск потокового воспроизведения {len(chunks)} фрагментов ({target_voice})...")
-
-            queue = asyncio.Queue()
             hp_vol_f = float(hp_vol) / 100.0 if float(hp_vol) > 1.0 else float(hp_vol)
             bh_vol_f = float(bh_vol) / 100.0 if float(bh_vol) > 1.0 else float(bh_vol)
 
-            # ── Producer (фоновая предгенерация чанков) ──────────────────────
-            async def producer():
-                for idx, chunk_text in enumerate(chunks):
-                    if not self._is_speaking:
-                        break
+            _log(
+                f"[Engine] Сессия #{my_session_id}: потоковый синтез {len(chunks)} чанков "
+                f"({target_voice}, rate={rate_str}, pitch={pitch_str}, translate={translate})..."
+            )
 
-                    cache_key = (chunk_text, target_voice, rate_str, pitch_str)
-                    if cache_key in _AUDIO_RAM_CACHE:
-                        cached_data, cached_sr = _AUDIO_RAM_CACHE[cache_key]
-                        print(f"[Producer] Взято из RAM-кэша (0 мс): «{chunk_text}»")
-                        await queue.put((cached_data.copy(), cached_sr, chunk_text))
-                        continue
-
-                    p_start = time.time()
-                    communicate = edge_tts.Communicate(
-                        chunk_text, target_voice, rate=rate_str, pitch=pitch_str
+            loop = asyncio.get_running_loop()
+            is_persistent_loop = loop in self._persistent_loops
+            if is_persistent_loop:
+                connector = self._loop_connectors.get(loop)
+                if connector is None or connector.closed:
+                    connector = _ReusableTCPConnector(
+                        family=socket.AF_INET, limit=4, keepalive_timeout=60, ttl_dns_cache=300
                     )
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tmp:
-                        tmp_path = tmp.name
+                    self._loop_connectors[loop] = connector
+            else:
+                connector = _ReusableTCPConnector(
+                    family=socket.AF_INET, limit=4, keepalive_timeout=30, ttl_dns_cache=300
+                )
+
+            queue: asyncio.Queue = asyncio.Queue(maxsize=4)
+            self._register_queue(my_session_id, loop, queue)
+            net_sem = asyncio.Semaphore(1)
+            net_spacing_lock = asyncio.Lock()
+            last_net_ts = 0.0
+            inflight_synth: dict[tuple[str, str, str, str], asyncio.Future] = {}
+            inflight_trans: dict[str, asyncio.Future] = {}
+
+            async def _translate_chunk(src: str) -> str:
+                with _CACHE_LOCK:
+                    cached_tr = _TRANSLATE_CACHE.get(src)
+                if cached_tr is not None:
+                    return cached_tr
+
+                tr_fut = inflight_trans.get(src)
+                if tr_fut is not None:
                     try:
-                        # Таймаут на короткий фрагмент
-                        await asyncio.wait_for(communicate.save(tmp_path), timeout=8.0)
-                        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
-                            continue
+                        return await tr_fut
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        return src
 
-                        data, samplerate = sf.read(tmp_path, dtype="float32")
-                        if len(data.shape) == 1:
-                            data = np.column_stack((data, data))
+                tr_fut = loop.create_future()
+                inflight_trans[src] = tr_fut
 
-                        # Сглаживание краев аудио (micro-fade) для устранения щелчков
-                        data = _apply_micro_fade(data)
+                def _do_translate(txt: str) -> str:
+                    try:
+                        res = GoogleTranslator(source="auto", target="en").translate(txt)
+                        if res and res.strip():
+                            return res.strip()
+                    except Exception:
+                        pass
+                    try:
+                        res = MyMemoryTranslator(source="ru-RU", target="en-US").translate(txt)
+                        if res and res.strip():
+                            return res.strip()
+                    except Exception:
+                        pass
+                    return txt
 
-                        # Сохранение в RAM-кэш (с вытеснением старых при превышении лимита)
-                        if len(_AUDIO_RAM_CACHE) >= _CACHE_MAX_SIZE:
-                            _AUDIO_RAM_CACHE.pop(next(iter(_AUDIO_RAM_CACHE)))
-                        _AUDIO_RAM_CACHE[cache_key] = (data.copy(), samplerate)
+                try:
+                    translated = await asyncio.wait_for(
+                        loop.run_in_executor(None, _do_translate, src),
+                        timeout=5.0,
+                    )
+                    res_text = translated.strip() if (translated and translated.strip()) else src
+                    if res_text != src:
+                        with _CACHE_LOCK:
+                            if len(_TRANSLATE_CACHE) >= _TRANSLATE_CACHE_MAX_SIZE:
+                                _TRANSLATE_CACHE.pop(next(iter(_TRANSLATE_CACHE)))
+                            _TRANSLATE_CACHE[src] = res_text
+                    if not tr_fut.done():
+                        tr_fut.set_result(res_text)
+                    return res_text
+                except asyncio.CancelledError:
+                    if not tr_fut.done():
+                        tr_fut.cancel()
+                    raise
+                except Exception as err:
+                    _log(f"[Engine] Translate error: {err}")
+                    if not tr_fut.done():
+                        tr_fut.set_result(src)
+                    return src
+                finally:
+                    inflight_trans.pop(src, None)
 
-                        p_dur = time.time() - p_start
-                        print(f"[Producer] Фрагмент {idx+1}/{len(chunks)} готов за {p_dur:.2f}с: «{chunk_text}»")
-                        await queue.put((data, samplerate, chunk_text))
-                    except Exception as err:
-                        print(f"[Producer] Ошибка фрагмента {idx+1} («{chunk_text}»): {err}")
-                    finally:
-                        if os.path.exists(tmp_path):
+            async def _prepare_chunk(idx: int, raw_chunk: str):
+                nonlocal last_net_ts
+                if self.session_id != my_session_id:
+                    return None
+
+                synth_text = await _translate_chunk(raw_chunk) if translate else raw_chunk
+                if not synth_text or not _has_speakable_chars(synth_text):
+                    return None
+                if self.session_id != my_session_id:
+                    return None
+
+                cache_key = (synth_text, target_voice, rate_str, pitch_str)
+                with _CACHE_LOCK:
+                    cached = _AUDIO_RAM_CACHE.get(cache_key)
+                if cached is not None:
+                    cached_data, cached_sr = cached
+                    _log(f"[Prefetch] Чанк {idx+1}/{len(chunks)} из RAM-кэша (0 мс): «{synth_text[:45]}»")
+                    return (cached_data.copy(), cached_sr, synth_text)
+
+                existing_fut = inflight_synth.get(cache_key)
+                if existing_fut is not None:
+                    _log(f"[Prefetch] Чанк {idx+1}/{len(chunks)} ждёт дубль в полёте: «{synth_text[:45]}»")
+                    res = await existing_fut
+                    if res is None:
+                        return None
+                    return (res[0].copy(), res[1], res[2])
+
+                fut = loop.create_future()
+                inflight_synth[cache_key] = fut
+
+                retry_delays = (0.4, 1.0)
+                first_byte_timeout = (
+                    max(10.0, len(synth_text) * 0.08)
+                    if idx == 0
+                    else max(12.0, len(synth_text) * 0.08)
+                )
+                stream_total_timeout = max(first_byte_timeout + 8.0, 22.0)
+                label_short = synth_text[:45]
+
+                try:
+                    async with net_sem:
+                        for attempt in range(3):
+                            if self.session_id != my_session_id:
+                                if not fut.done():
+                                    fut.set_result(None)
+                                return None
+
+                            if idx > 0 or attempt > 0:
+                                async with net_spacing_lock:
+                                    now = time.monotonic()
+                                    wait_s = 0.18 - (now - last_net_ts)
+                                    if wait_s > 0:
+                                        await asyncio.sleep(wait_s)
+                                    last_net_ts = time.monotonic()
+                            else:
+                                async with net_spacing_lock:
+                                    last_net_ts = time.monotonic()
+
+                            p_start = time.time()
+                            communicate = edge_tts.Communicate(
+                                synth_text,
+                                target_voice,
+                                rate=rate_str,
+                                pitch=pitch_str,
+                                connector=connector,
+                                connect_timeout=5,
+                                receive_timeout=12,
+                            )
                             try:
-                                os.remove(tmp_path)
-                            except Exception:
-                                pass
-                await queue.put(None)
+                                async def _collect_stream() -> bytes:
+                                    buf = bytearray()
+                                    stream_it = communicate.stream().__aiter__()
+                                    deadline_first = time.monotonic() + first_byte_timeout
+                                    deadline_total = time.monotonic() + stream_total_timeout
+                                    try:
+                                        while True:
+                                            if self.session_id != my_session_id:
+                                                raise asyncio.CancelledError()
+                                            now = time.monotonic()
+                                            rem = (deadline_total - now) if buf else (deadline_first - now)
+                                            if rem <= 0:
+                                                raise TimeoutError()
+                                            try:
+                                                msg = await asyncio.wait_for(
+                                                    stream_it.__anext__(), timeout=rem
+                                                )
+                                            except StopAsyncIteration:
+                                                break
+                                            if msg.get("type") == "audio" and msg["data"]:
+                                                buf.extend(msg["data"])
+                                    finally:
+                                        try:
+                                            await stream_it.aclose()
+                                        except Exception:
+                                            pass
+                                    return bytes(buf)
 
-            # ── Consumer (мгновенное непрерывное воспроизведение) ────────────
-            async def consumer():
-                loop = asyncio.get_running_loop()
-                s_hp = None
-                s_bh = None
-                first_sound = True
+                                raw_bytes = await _collect_stream()
+                                if not raw_bytes:
+                                    raise ValueError("NoAudioReceived: empty MP3 stream")
 
-                # Сброс буфера CoreAudio перед началом стриминга
+                                t_dec = time.time()
+                                data, samplerate = await loop.run_in_executor(
+                                    None, _decode_and_process_audio, raw_bytes
+                                )
+                                dec_dur = time.time() - t_dec
+                                if len(data) == 0:
+                                    if not fut.done():
+                                        fut.set_result(None)
+                                    return None
+
+                                with _CACHE_LOCK:
+                                    if len(_AUDIO_RAM_CACHE) >= _CACHE_MAX_SIZE:
+                                        _AUDIO_RAM_CACHE.pop(next(iter(_AUDIO_RAM_CACHE)))
+                                    _AUDIO_RAM_CACHE[cache_key] = (data.copy(), samplerate)
+
+                                p_dur = time.time() - p_start
+                                _log(
+                                    f"[Prefetch] Чанк {idx+1}/{len(chunks)} готов за {p_dur:.2f}с "
+                                    f"(decode={dec_dur:.3f}с, {len(synth_text)} симв.): «{label_short}»"
+                                )
+                                res_tuple = (data, samplerate, synth_text)
+                                if not fut.done():
+                                    fut.set_result((data.copy(), samplerate, synth_text))
+                                return res_tuple
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as err:
+                                err_desc = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
+                                elapsed_try = time.time() - p_start
+                                if attempt < len(retry_delays):
+                                    delay = retry_delays[attempt]
+                                    _log(
+                                        f"[Prefetch] Повтор #{attempt+2} для чанка {idx+1} "
+                                        f"после {elapsed_try:.2f}с через {delay}с ({err_desc})"
+                                    )
+                                    await asyncio.sleep(delay)
+                                else:
+                                    _log(f"[Prefetch] Сбой чанка {idx+1} после 3 попыток ({err_desc})")
+                                    if not fut.done():
+                                        fut.set_result(None)
+                                    return None
+                except asyncio.CancelledError:
+                    if not fut.done():
+                        fut.cancel()
+                    raise
+                except Exception as err:
+                    _log(f"[Prefetch] Неожиданная ошибка чанка {idx+1}: {err}")
+                    if not fut.done():
+                        fut.set_result(None)
+                    return None
+                finally:
+                    inflight_synth.pop(cache_key, None)
+
+            # ── TTFA-first + Ordered Prefetch Pipeline ──────────────────────
+            async def producer():
+                in_flight: deque[asyncio.Task] = deque()
+                next_idx = 0
+                prefetch_window = 2
                 try:
-                    sd.stop()
-                except Exception:
+                    # 1. Гарантированный старт с 1-го чанка (запрет тихого пропуска начала фразы)
+                    if self.session_id == my_session_id and len(chunks) > 0:
+                        first_task = asyncio.create_task(_prepare_chunk(0, chunks[0]))
+                        self._register_task(my_session_id, loop, first_task)
+                        in_flight.append(first_task)
+                        next_idx = 1
+
+                        head_task = in_flight.popleft()
+                        first_res = await head_task
+                        if self.session_id != my_session_id:
+                            return
+                        if first_res is None:
+                            _log("[Prefetch] Прерывание сессии: не удалось синтезировать 1-й чанк после 3 попыток")
+                            return
+                        await queue.put(first_res)
+
+                    # 2. Фоновая предзагрузка следующих чанков
+                    while self.session_id == my_session_id and (
+                        next_idx < len(chunks) or in_flight
+                    ):
+                        while (
+                            next_idx < len(chunks)
+                            and len(in_flight) < prefetch_window
+                            and self.session_id == my_session_id
+                        ):
+                            t = asyncio.create_task(_prepare_chunk(next_idx, chunks[next_idx]))
+                            self._register_task(my_session_id, loop, t)
+                            in_flight.append(t)
+                            next_idx += 1
+
+                        if not in_flight:
+                            break
+
+                        head_task = in_flight.popleft()
+                        res = await head_task
+
+                        if self.session_id != my_session_id:
+                            break
+                        if res is not None:
+                            await queue.put(res)
+                except asyncio.CancelledError:
                     pass
+                finally:
+                    for t in in_flight:
+                        if not t.done():
+                            t.cancel()
+                    while True:
+                        try:
+                            queue.put_nowait(None)
+                            break
+                        except asyncio.QueueFull:
+                            if self.session_id != my_session_id:
+                                try:
+                                    queue.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    break
+                            else:
+                                await asyncio.sleep(0.05)
+
+            # ── Consumer (постоянный callback-вывод, 200 мс тишина в конце, без abort) ──
+            async def consumer():
+                first_sound = True
+                chunks_enqueued = 0
+                last_sr = 24000
+                pending_events: list[threading.Event] = []
 
                 try:
-                    while self._is_speaking:
+                    while self.session_id == my_session_id:
                         item = await queue.get()
-                        if item is None:
+                        if item is None or self.session_id != my_session_id:
                             break
 
                         data, samplerate, chunk_text = item
+                        last_sr = samplerate
 
-                        # Открытие OutputStream при первом чанке с известным samplerate
-                        if s_hp is None and self.hp_device is not None and hp_vol_f > 0:
-                            try:
-                                s_hp = sd.OutputStream(
-                                    device=self.hp_device, channels=2, samplerate=samplerate
-                                )
-                                s_hp.start()
-                            except Exception as e:
-                                print(f"[Consumer] Ошибка открытия HP: {e}")
+                        # Дожидаемся завершения 50 мс Hann fade-out прошлой сессии, если он идёт прямо сейчас
+                        with self._channels_lock:
+                            chs_wait = [c for c in (self._hp_channel, self._bh_channel) if c is not None]
+                        for ch in chs_wait:
+                            ch.wait_fade_done(timeout=0.10)
 
-                        if s_bh is None and self.bh_device is not None and bh_vol_f > 0:
-                            try:
-                                s_bh = sd.OutputStream(
-                                    device=self.bh_device, channels=2, samplerate=samplerate
-                                )
-                                s_bh.start()
-                            except Exception as e:
-                                print(f"[Consumer] Ошибка открытия BH: {e}")
+                        if self.session_id != my_session_id:
+                            break
 
-                        active = [s for s in (s_hp, s_bh) if s is not None]
-                        with self._streams_lock:
-                            self._active_streams = list(active)
+                        hp_ch, bh_ch = self._ensure_channels(samplerate)
 
                         if first_sound:
                             first_sound = False
-                            print(f"[Consumer] ▶ Первое предложение зазвучало через {time.time() - t_start:.2f} сек.")
+                            _log(f"[Consumer] ▶ TTFA (первый звук): {time.time() - t_start:.2f} сек.")
                             if self.on_speaking_start:
                                 try:
                                     self.on_speaking_start()
                                 except Exception:
                                     pass
 
-                        # Параллельная запись чанка в наушники и BlackHole
-                        def _play_chunk():
-                            threads = []
-                            if s_hp is not None and hp_vol_f > 0:
-                                d_hp = np.ascontiguousarray(data * hp_vol_f, dtype=np.float32)
-                                threads.append(threading.Thread(target=lambda: s_hp.write(d_hp), daemon=True))
-                            if s_bh is not None and bh_vol_f > 0:
-                                d_bh = np.ascontiguousarray(data * bh_vol_f, dtype=np.float32)
-                                threads.append(threading.Thread(target=lambda: s_bh.write(d_bh), daemon=True))
-                            for t in threads:
-                                t.start()
-                            for t in threads:
-                                t.join()
+                        if hp_ch is not None:
+                            d_hp = (
+                                np.ascontiguousarray(data * hp_vol_f, dtype=np.float32)
+                                if hp_vol_f > 0
+                                else np.zeros_like(data)
+                            )
+                            ev_hp = threading.Event()
+                            hp_ch.enqueue(d_hp, ev_hp)
+                            pending_events.append(ev_hp)
 
-                        await loop.run_in_executor(None, _play_chunk)
+                        if bh_ch is not None:
+                            d_bh = (
+                                np.ascontiguousarray(data * bh_vol_f, dtype=np.float32)
+                                if bh_vol_f > 0
+                                else np.zeros_like(data)
+                            )
+                            ev_bh = threading.Event()
+                            bh_ch.enqueue(d_bh, ev_bh)
+                            pending_events.append(ev_bh)
 
-                finally:
-                    with self._streams_lock:
-                        for s in (s_hp, s_bh):
-                            if s is not None:
-                                try:
-                                    s.stop()
-                                    s.close()
-                                except Exception:
-                                    pass
-                        self._active_streams.clear()
+                        chunks_enqueued += 1
+
+                    # В конце обычной фразы дописываем 200 мс тишины (нулей) для полного сброса CoreAudio
+                    if chunks_enqueued > 0 and self.session_id == my_session_id:
+                        tail_silence = np.zeros((int(last_sr * 0.20), 2), dtype=np.float32)
+                        with self._channels_lock:
+                            hp_ch = self._hp_channel
+                            bh_ch = self._bh_channel
+                        if hp_ch is not None:
+                            ev_t_hp = threading.Event()
+                            hp_ch.enqueue(tail_silence, ev_t_hp)
+                            pending_events.append(ev_t_hp)
+                        if bh_ch is not None:
+                            ev_t_bh = threading.Event()
+                            bh_ch.enqueue(tail_silence, ev_t_bh)
+                            pending_events.append(ev_t_bh)
+
+                    # Ждём пока аппаратные callback'и доиграют последний чанк + 200 мс тишины
+                    for ev in pending_events:
+                        while not ev.is_set() and self.session_id == my_session_id:
+                            await asyncio.sleep(0.02)
+                except asyncio.CancelledError:
+                    pass
+
+            prod_task = asyncio.create_task(producer())
+            cons_task = asyncio.create_task(consumer())
+            self._register_task(my_session_id, loop, prod_task)
+            self._register_task(my_session_id, loop, cons_task)
 
             try:
-                await asyncio.gather(producer(), consumer())
+                await asyncio.gather(prod_task, cons_task, return_exceptions=True)
             finally:
-                self._is_speaking = False
-                if self.on_speaking_done:
+                if not is_persistent_loop:
+                    try:
+                        await connector.force_close()
+                    except Exception:
+                        pass
+
+                with self._state_lock:
+                    is_current = my_session_id == self._session_id
+                    if is_current:
+                        self._is_speaking = False
+                        self._active_tasks.clear()
+                        self._active_queues.clear()
+
+                if is_current and self.on_speaking_done:
                     try:
                         self.on_speaking_done()
                     except Exception:
                         pass
+
+                status_tag = "✓ Завершено" if is_current else "⏹ Прервано (Barge-in / Stop)"
                 label = target_text[:40] + ("…" if len(target_text) > 40 else "")
-                print(f"[Engine] ✓ Воспроизведение завершено: «{label}» ({time.time() - t_start:.2f} сек)")
+                _log(
+                    f"[Engine] {status_tag} #{my_session_id}: «{label}» ({time.time() - t_start:.2f} сек)"
+                )
