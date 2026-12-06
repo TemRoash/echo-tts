@@ -1,0 +1,766 @@
+<!DOCTYPE html>
+<html lang="ru" class="h-full">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Эхо — Voice TTS</title>
+
+  <!-- Tailwind CSS Play CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            canvas:   'rgba(24, 25, 27, 0.85)',
+            sage:     '#A3B899',
+            lavender: '#B6B5D8',
+            sand:     '#D9C5B2',
+            coral:    '#E29578',
+          },
+          fontFamily: {
+            sans: ['-apple-system', 'BlinkMacSystemFont', '"Inter"', '"SF Pro Display"', 'sans-serif'],
+          },
+        }
+      }
+    }
+  </script>
+
+  <style>
+    * { box-sizing: border-box; -webkit-font-smoothing: antialiased; }
+    html, body { margin: 0; padding: 0; height: 100%; background: transparent; }
+
+    /* Drag areas: only specific drag handles */
+    .pywebview-drag-region {
+      -webkit-app-region: drag;
+    }
+
+    /* All interactive controls strictly no-drag */
+    .no-drag,
+    textarea,
+    select,
+    option,
+    button,
+    input,
+    .chip-btn,
+    input[type=range] {
+      -webkit-app-region: no-drag !important;
+      pointer-events: auto !important;
+    }
+
+    /* Scrollbars */
+    ::-webkit-scrollbar { width: 4px; height: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.15); border-radius: 99px; }
+
+    textarea { resize: none; }
+
+    /* Pulse dot */
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50%       { opacity: 0.4; transform: scale(0.85); }
+    }
+    .pulse-dot { animation: pulse-dot 2.2s ease-in-out infinite; }
+
+    /* Sound wave bars */
+    .wave-bar {
+      width: 2.5px;
+      height: 3px;
+      border-radius: 2px;
+      transition: height 0.15s ease, opacity 0.2s ease;
+      background-color: rgba(255, 255, 255, 0.2);
+    }
+    .wave-active .wave-bar:nth-child(1) {
+      animation: wave 0.7s ease-in-out infinite alternate;
+      background-color: #A3B899;
+    }
+    .wave-active .wave-bar:nth-child(2) {
+      animation: wave 0.5s ease-in-out 0.15s infinite alternate;
+      background-color: #B6B5D8;
+    }
+    .wave-active .wave-bar:nth-child(3) {
+      animation: wave 0.65s ease-in-out 0.3s infinite alternate;
+      background-color: #D9C5B2;
+    }
+    .wave-active .wave-bar:nth-child(4) {
+      animation: wave 0.45s ease-in-out 0.45s infinite alternate;
+      background-color: #E29578;
+    }
+
+    @keyframes wave {
+      0%   { height: 3px; }
+      100% { height: 13px; }
+    }
+
+    /* Range slider custom */
+    input[type=range] {
+      -webkit-appearance: none;
+      background: transparent;
+      cursor: pointer;
+    }
+    input[type=range]::-webkit-slider-runnable-track {
+      height: 3px;
+      border-radius: 99px;
+      background: rgba(255,255,255,0.12);
+    }
+    input[type=range]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 11px; height: 11px;
+      border-radius: 50%;
+      background: #B6B5D8;
+      margin-top: -4px;
+      transition: background 0.15s, transform 0.1s;
+    }
+    input[type=range]:hover::-webkit-slider-thumb {
+      background: #D9C5B2;
+      transform: scale(1.15);
+    }
+
+    .chip-btn {
+      transition: all 0.15s ease;
+    }
+    .chip-btn:active { transform: scale(0.96); }
+  </style>
+</head>
+
+<body class="h-full select-none text-white/90">
+
+  <!-- Root Card: HUD Window -->
+  <div id="app"
+    class="w-full h-full flex flex-col rounded-2xl border border-white/10 overflow-hidden backdrop-blur-xl"
+    style="background: rgba(24, 25, 27, 0.88);">
+
+    <!-- ══════════════════════ 1. HEADER ══════════════════════ -->
+    <header id="window-header"
+      class="flex items-center justify-between px-3.5 pt-2.5 pb-2 shrink-0 border-b border-white/[0.06] select-none">
+      
+      <!-- Left: Brand (draggable) + RU->EN Toggle -->
+      <div class="flex items-center gap-2.5">
+        <!-- Logo/Title is a dedicated drag handle -->
+        <div class="pywebview-drag-region flex items-center gap-1.5 font-semibold text-xs tracking-wider uppercase select-none cursor-grab active:cursor-grabbing"
+             style="-webkit-app-region: drag;"
+             title="Перетащить окно">
+          <span class="w-2 h-2 rounded-full bg-lavender shadow-[0_0_8px_rgba(182,181,216,0.6)]"></span>
+          <span>Эхо</span>
+          <span class="text-white/30 text-[10px] font-normal lowercase tracking-normal">tts</span>
+        </div>
+
+        <!-- RU -> EN pill toggle (strictly no-drag) -->
+        <button id="translate-toggle" type="button"
+          style="-webkit-app-region: no-drag !important; pointer-events: auto; cursor: pointer;"
+          title="Синхронный перевод RU → EN (голос Christopher)"
+          class="no-drag flex items-center gap-1 px-2 py-0.5 rounded-full border border-white/10 bg-white/[0.04] text-[10px] text-white/50 hover:text-white transition-all cursor-pointer">
+          <span class="font-mono text-[9px] opacity-70">A→文</span>
+          <span class="font-medium tracking-tight">RU→EN</span>
+          <span id="trans-indicator" class="w-1.5 h-1.5 rounded-full bg-white/20 ml-0.5 transition-colors"></span>
+        </button>
+      </div>
+
+      <!-- Drag spacer between left controls and right controls -->
+      <div class="pywebview-drag-region flex-1 h-full min-w-[20px] self-stretch cursor-grab active:cursor-grabbing"
+           style="-webkit-app-region: drag;"
+           title="Перетащить окно"></div>
+
+      <!-- Right: BH Status + Visualizer + Voice Selector + Window Controls (strictly no-drag) -->
+      <div class="flex items-center gap-2.5 shrink-0" style="-webkit-app-region: no-drag !important; pointer-events: auto;">
+        
+        <!-- Audio wave visualizer -->
+        <div id="visualizer" class="flex items-end gap-[2px] h-3.5 px-0.5 py-0.5" title="Индикатор звучания">
+          <span class="wave-bar"></span>
+          <span class="wave-bar"></span>
+          <span class="wave-bar"></span>
+          <span class="wave-bar"></span>
+        </div>
+
+        <!-- BlackHole status -->
+        <div id="bh-status" class="flex items-center gap-1.5" title="Статус аудиокабеля BlackHole">
+          <span id="bh-dot" class="pulse-dot w-1.5 h-1.5 rounded-full bg-sage inline-block"></span>
+          <span id="bh-label" class="text-[10px] text-sage font-medium tracking-tight">BlackHole</span>
+        </div>
+
+        <!-- Voice Selector (защищен от перетаскивания и залипания) -->
+        <div class="relative no-drag" style="-webkit-app-region: no-drag !important; pointer-events: auto; cursor: pointer;">
+          <select id="voice-select"
+            style="-webkit-app-region: no-drag !important; pointer-events: auto; cursor: pointer;"
+            class="no-drag bg-white/[0.05] text-white/85 text-[10.5px] font-medium border border-white/10 rounded-md px-2 py-0.5 focus:outline-none focus:border-lavender/40 cursor-pointer">
+            <option value="en-US-AndrewMultilingualNeural" selected>Andrew (Мужской - уверенный)</option>
+            <option value="en-US-BrianMultilingualNeural">Brian (Мужской - мягкий)</option>
+            <option value="en-US-AvaMultilingualNeural">Ava (Женский - выразительный)</option>
+            <option value="en-US-EmmaMultilingualNeural">Emma (Женский - спокойный)</option>
+          </select>
+        </div>
+
+        <!-- Window buttons: Minimize & Close -->
+        <div class="flex items-center gap-0.5 pl-1 ml-0.5 border-l border-white/10" style="-webkit-app-region: no-drag !important; pointer-events: auto;">
+          <button id="win-min" type="button"
+            style="-webkit-app-region: no-drag !important; pointer-events: auto; cursor: pointer;"
+            title="Свернуть (или Esc)"
+            class="no-drag w-5 h-5 flex items-center justify-center rounded text-white/40 hover:text-white hover:bg-white/10 transition-colors cursor-pointer text-xs leading-none">
+            —
+          </button>
+          <button id="win-close" type="button"
+            style="-webkit-app-region: no-drag !important; pointer-events: auto; cursor: pointer;"
+            title="Закрыть"
+            class="no-drag w-5 h-5 flex items-center justify-center rounded text-white/40 hover:text-coral hover:bg-coral/15 transition-colors cursor-pointer text-xs leading-none">
+            ✕
+          </button>
+        </div>
+
+      </div>
+    </header>
+
+    <!-- ══════════════════════ 2. TEXTAREA ══════════════════════ -->
+    <div class="flex-1 px-3 pt-2 pb-1 min-h-0" style="-webkit-app-region: no-drag; pointer-events: auto;">
+      <textarea id="text-input"
+        autofocus
+        placeholder="Введите текст… Enter — озвучить, Shift+Enter — перенос строки, ↑↓ — история"
+        style="-webkit-app-region: no-drag; pointer-events: auto;"
+        class="no-drag w-full h-full bg-white/[0.035] border border-white/[0.08]
+               rounded-xl text-white/95 text-[13px] leading-relaxed
+               placeholder:text-white/20 px-3 py-2
+               focus:outline-none focus:border-lavender/35 focus:bg-white/[0.05]
+               transition-all duration-150"></textarea>
+    </div>
+
+    <!-- ══════════════════════ 3. CONTROLS ROW ══════════════════════ -->
+    <div id="controls-row"
+      style="-webkit-app-region: no-drag; pointer-events: auto;"
+      class="no-drag flex items-center gap-3 px-3.5 py-1.5 shrink-0 bg-black/10 border-t border-white/[0.04]">
+
+      <!-- Rate -->
+      <div class="flex flex-col gap-0.5 min-w-[68px] no-drag" style="-webkit-app-region: no-drag; pointer-events: auto;">
+        <div class="flex justify-between text-[9px] text-white/40 font-medium uppercase tracking-wider select-none">
+          <span>Темп</span>
+          <span id="rate-val" class="text-sand font-mono">+0%</span>
+        </div>
+        <input id="rate-slider" type="range" min="-50" max="50" value="0"
+          style="-webkit-app-region: no-drag; pointer-events: auto;" class="no-drag w-full" />
+      </div>
+
+      <!-- Pitch -->
+      <div class="flex flex-col gap-0.5 min-w-[68px] no-drag" style="-webkit-app-region: no-drag; pointer-events: auto;">
+        <div class="flex justify-between text-[9px] text-white/40 font-medium uppercase tracking-wider select-none">
+          <span>Тон</span>
+          <span id="pitch-val" class="text-lavender font-mono">+0Hz</span>
+        </div>
+        <input id="pitch-slider" type="range" min="-20" max="20" value="0"
+          style="-webkit-app-region: no-drag; pointer-events: auto;" class="no-drag w-full" />
+      </div>
+
+      <!-- Vol Headphones -->
+      <div class="flex flex-col gap-0.5 min-w-[62px] no-drag" style="-webkit-app-region: no-drag; pointer-events: auto;">
+        <div class="flex justify-between text-[9px] text-white/40 font-medium uppercase tracking-wider select-none">
+          <span>Наушники</span>
+          <span id="vol-hp-val" class="text-sage font-mono">100%</span>
+        </div>
+        <input id="vol-hp-slider" type="range" min="0" max="100" value="100"
+          style="-webkit-app-region: no-drag; pointer-events: auto;" class="no-drag w-full" />
+      </div>
+
+      <!-- Vol BlackHole -->
+      <div class="flex flex-col gap-0.5 min-w-[62px] no-drag" style="-webkit-app-region: no-drag; pointer-events: auto;">
+        <div class="flex justify-between text-[9px] text-white/40 font-medium uppercase tracking-wider select-none">
+          <span>BlackHole</span>
+          <span id="vol-bh-val" class="text-coral font-mono">100%</span>
+        </div>
+        <input id="vol-bh-slider" type="range" min="0" max="100" value="100"
+          style="-webkit-app-region: no-drag; pointer-events: auto;" class="no-drag w-full" />
+      </div>
+
+      <!-- Dynamic Action Button: Play / Stop -->
+      <div class="ml-auto shrink-0 no-drag" style="-webkit-app-region: no-drag; pointer-events: auto;">
+        <button id="action-btn" type="button"
+          style="-webkit-app-region: no-drag; pointer-events: auto;"
+          class="no-drag flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all duration-150 cursor-pointer shadow-sm bg-lavender/15 hover:bg-lavender/25 text-lavender border border-lavender/30">
+          <span id="action-icon">▶</span>
+          <span id="action-text">Озвучить</span>
+        </button>
+      </div>
+
+    </div>
+
+    <!-- ══════════════════════ 4. SOUNDBOARD / PHRASES ROW ══════════════════════ -->
+    <div class="flex items-center gap-1.5 px-3.5 py-2 shrink-0 border-t border-white/[0.05] overflow-hidden"
+      style="-webkit-app-region: no-drag; pointer-events: auto;">
+      <span class="text-[9px] text-white/30 uppercase tracking-widest shrink-0 font-medium mr-1 select-none">Фразы</span>
+
+      <!-- Chips list -->
+      <div id="chips-container" class="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 flex-1 min-w-0"
+        style="-webkit-app-region: no-drag; pointer-events: auto;">
+        <!-- Filled dynamically from JS -->
+      </div>
+
+      <!-- Add current phrase button (+) -->
+      <button id="add-phrase-btn" type="button"
+        style="-webkit-app-region: no-drag; pointer-events: auto;"
+        title="Сохранить текст из поля ввода в быстрые фразы"
+        class="no-drag shrink-0 w-6 h-6 flex items-center justify-center rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-white/60 hover:text-white text-xs transition-colors cursor-pointer">
+        +
+      </button>
+    </div>
+
+  </div><!-- /#app -->
+
+
+  <!-- ══════════════════════ JAVASCRIPT ══════════════════════ -->
+  <script>
+    // ── Elements ──────────────────────────────────────────────
+    const appContainer    = document.getElementById('app');
+    const windowHeader    = document.getElementById('window-header');
+    const textInput       = document.getElementById('text-input');
+    const voiceSelect     = document.getElementById('voice-select');
+    const rateSlider      = document.getElementById('rate-slider');
+    const pitchSlider     = document.getElementById('pitch-slider');
+    const volHpSlider     = document.getElementById('vol-hp-slider');
+    const volBhSlider     = document.getElementById('vol-bh-slider');
+    const rateVal         = document.getElementById('rate-val');
+    const pitchVal        = document.getElementById('pitch-val');
+    const volHpVal        = document.getElementById('vol-hp-val');
+    const volBhVal        = document.getElementById('vol-bh-val');
+    const actionBtn       = document.getElementById('action-btn');
+    const actionIcon      = document.getElementById('action-icon');
+    const actionText      = document.getElementById('action-text');
+    const visualizer      = document.getElementById('visualizer');
+    const translateToggle = document.getElementById('translate-toggle');
+    const transIndicator  = document.getElementById('trans-indicator');
+    const chipsContainer  = document.getElementById('chips-container');
+    const addPhraseBtn    = document.getElementById('add-phrase-btn');
+    const winMin          = document.getElementById('win-min');
+    const winClose        = document.getElementById('win-close');
+    const bhDot           = document.getElementById('bh-dot');
+    const bhLabel         = document.getElementById('bh-label');
+
+    // ── State ─────────────────────────────────────────────────
+    let isPlaying = false;
+    window.isTranslateActive = false;
+    const history = [];
+    let historyIdx = -1;
+    let draftText = '';
+
+    const COLOR_CLASSES = {
+      sage:     'bg-sage/15 hover:bg-sage/25 text-sage border-sage/25',
+      lavender: 'bg-lavender/15 hover:bg-lavender/25 text-lavender border-lavender/25',
+      sand:     'bg-sand/15 hover:bg-sand/25 text-sand border-sand/25',
+      coral:    'bg-coral/15 hover:bg-coral/25 text-coral border-coral/25'
+    };
+
+    // ── Плавное нативное перетаскивание окна по пустым областям ─────────
+    let isDraggingWindow = false;
+    let startScreenX = 0;
+    let startScreenY = 0;
+    let pendingDx = 0;
+    let pendingDy = 0;
+    let rafId = null;
+
+    appContainer.addEventListener('mousedown', (e) => {
+      // КРИТИЧЕСКАЯ ЗАЩИТА: ни при каких условиях не начинать перемещение,
+      // если клик совершен по селекту, кнопке, инпуту, textarea или любому no-drag элементу
+      if (
+        e.target.closest('select, option, button, input, textarea, .no-drag, .chip-btn, #chips-container, #voice-select') ||
+        ['SELECT', 'OPTION', 'BUTTON', 'INPUT', 'TEXTAREA'].includes(e.target.tagName)
+      ) {
+        return;
+      }
+      isDraggingWindow = true;
+      startScreenX = e.screenX;
+      startScreenY = e.screenY;
+      pendingDx = 0;
+      pendingDy = 0;
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!isDraggingWindow) return;
+      const dx = e.screenX - startScreenX;
+      const dy = e.screenY - startScreenY;
+      if (dx === 0 && dy === 0) return;
+
+      startScreenX = e.screenX;
+      startScreenY = e.screenY;
+      pendingDx += dx;
+      pendingDy += dy;
+
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          if (pendingDx !== 0 || pendingDy !== 0) {
+            const mx = pendingDx;
+            const my = pendingDy;
+            pendingDx = 0;
+            pendingDy = 0;
+            if (window.pywebview?.api?.move_by) {
+              window.pywebview.api.move_by(mx, my);
+            }
+          }
+        });
+      }
+    });
+
+    const stopDrag = () => {
+      isDraggingWindow = false;
+      pendingDx = 0;
+      pendingDy = 0;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
+    window.addEventListener('mouseup', stopDrag);
+    window.addEventListener('blur', stopDrag);
+
+    // ── Защита выпадающего списка голосов от залипания и всплытия ─
+    voiceSelect.addEventListener('mousedown', (e) => {
+      e.stopPropagation();
+      stopDrag();
+    });
+    voiceSelect.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      stopDrag();
+    });
+    voiceSelect.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    // ── Защита событий кнопок и слайдеров от всплытия ───────────
+    [translateToggle, winMin, winClose, actionBtn, addPhraseBtn].forEach(el => {
+      ['mousedown', 'pointerdown', 'touchstart'].forEach(evtType => {
+        el.addEventListener(evtType, (e) => {
+          e.stopPropagation();
+          stopDrag();
+        });
+      });
+    });
+
+    [rateSlider, pitchSlider, volHpSlider, volBhSlider].forEach(slider => {
+      ['mousedown', 'pointerdown', 'touchstart'].forEach(evtType => {
+        slider.addEventListener(evtType, (e) => {
+          e.stopPropagation();
+          stopDrag();
+        });
+      });
+    });
+
+    // ── Индикация значений слайдеров ───────────────────────────
+    rateSlider.addEventListener('input', () => {
+      const v = parseInt(rateSlider.value);
+      rateVal.textContent = (v >= 0 ? '+' : '') + v + '%';
+    });
+
+    pitchSlider.addEventListener('input', () => {
+      const v = parseInt(pitchSlider.value);
+      pitchVal.textContent = (v >= 0 ? '+' : '') + v + 'Hz';
+    });
+
+    volHpSlider.addEventListener('input', () => {
+      volHpVal.textContent = volHpSlider.value + '%';
+    });
+
+    volBhSlider.addEventListener('input', () => {
+      volBhVal.textContent = volBhSlider.value + '%';
+    });
+
+    // ── RU -> EN Translate Toggle ─────────────────────────────
+    translateToggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      window.isTranslateActive = !window.isTranslateActive;
+      if (window.isTranslateActive) {
+        translateToggle.classList.add('bg-blue-600', 'border-blue-500', 'text-white', 'shadow-md');
+        translateToggle.classList.remove('border-white/10', 'bg-white/[0.04]', 'text-white/50');
+        transIndicator.classList.remove('bg-white/20');
+        transIndicator.classList.add('bg-blue-300', 'shadow-[0_0_8px_#60a5fa]');
+      } else {
+        translateToggle.classList.remove('bg-blue-600', 'border-blue-500', 'text-white', 'shadow-md');
+        translateToggle.classList.add('border-white/10', 'bg-white/[0.04]', 'text-white/50');
+        transIndicator.classList.remove('bg-blue-300', 'shadow-[0_0_8px_#60a5fa]');
+        transIndicator.classList.add('bg-white/20');
+      }
+    });
+
+    // ── Управление окном ───────────────────────────────────────
+    winMin.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (window.pywebview?.api?.minimize) {
+        window.pywebview.api.minimize();
+      }
+    });
+
+    winClose.addEventListener('click', (e) => {
+      e.stopPropagation();
+      winClose.style.opacity = '0.4';
+      if (window.pywebview?.api?.close_app) {
+        window.pywebview.api.close_app();
+      }
+    });
+
+    // ── Контроллер состояния воспроизведения ──────────────────
+    let playSafetyTimer = null;
+
+    window.setPlayingState = function(playing) {
+      isPlaying = !!playing;
+      clearTimeout(playSafetyTimer);
+
+      if (isPlaying) {
+        actionBtn.className = 'no-drag flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all duration-150 cursor-pointer shadow-sm bg-coral/20 hover:bg-coral/30 text-coral border border-coral/40';
+        actionIcon.textContent = '■';
+        actionText.textContent = 'Стоп';
+        visualizer.classList.add('wave-active');
+
+        playSafetyTimer = setTimeout(() => {
+          window.setPlayingState(false);
+        }, 25000);
+      } else {
+        actionBtn.className = 'no-drag flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold tracking-wide transition-all duration-150 cursor-pointer shadow-sm bg-lavender/15 hover:bg-lavender/25 text-lavender border border-lavender/30';
+        actionIcon.textContent = '▶';
+        actionText.textContent = 'Озвучить';
+        visualizer.classList.remove('wave-active');
+      }
+    };
+
+    window.focusInput = function() {
+      textInput.focus();
+    };
+
+    // ── Отправка текста в синтезатор ───────────────────────────
+    async function playText(text) {
+      if (!text || !text.trim()) return;
+      const clean = text.trim();
+      try {
+        const voice = document.getElementById('voice-select')?.value || 'en-US-AndrewMultilingualNeural';
+        const rate = parseInt(document.getElementById('rate-slider')?.value || 0);
+        const pitch = parseInt(document.getElementById('pitch-slider')?.value || 0);
+        const hpVal = document.getElementById('vol-hp-slider')?.value || document.getElementById('hp-slider')?.value || 100;
+        const bhVal = document.getElementById('vol-bh-slider')?.value || document.getElementById('bh-slider')?.value || 100;
+        const hpVol = parseFloat(hpVal) > 1.0 ? parseFloat(hpVal) / 100 : parseFloat(hpVal);
+        const bhVol = parseFloat(bhVal) > 1.0 ? parseFloat(bhVal) / 100 : parseFloat(bhVal);
+        const translate = Boolean(window.isTranslateActive);
+
+        console.log('[playText] Calling speak:', { text: clean, voice, rate, pitch, hpVol, bhVol, translate });
+        if (window.setPlayingState) setPlayingState(true);
+
+        if (window.pywebview?.api?.speak) {
+          await window.pywebview.api.speak(clean, voice, rate, pitch, hpVol, bhVol, translate);
+        } else {
+          console.warn('[playText] window.pywebview.api.speak не найден (браузерный режим)');
+          setTimeout(() => { if (window.setPlayingState) setPlayingState(false); }, 2500);
+        }
+      } catch (err) {
+        console.error("[JS Error in playText]:", err);
+        if (window.setPlayingState) setPlayingState(false);
+      }
+    }
+
+    const triggerSpeak = playText;
+
+    function triggerStop() {
+      console.log('[UI] triggerStop called');
+      if (window.pywebview?.api?.stop) {
+        window.pywebview.api.stop();
+      }
+      window.setPlayingState(false);
+    }
+
+    actionBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (isPlaying) {
+        triggerStop();
+      } else {
+        const text = textInput.value.trim();
+        if (text) {
+          history.unshift(text);
+          historyIdx = -1;
+          draftText = '';
+          textInput.value = '';
+          playText(text);
+        }
+      }
+    });
+
+    // ── Клавиатура в поле ввода ───────────────────────────────
+    textInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        const text = textInput.value.trim();
+        if (!text) return;
+
+        history.unshift(text);
+        historyIdx = -1;
+        draftText = '';
+        textInput.value = '';
+
+        playText(text);
+        return;
+      }
+
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (historyIdx === -1) draftText = textInput.value;
+        if (historyIdx < history.length - 1) {
+          historyIdx++;
+          textInput.value = history[historyIdx];
+          textInput.setSelectionRange(textInput.value.length, textInput.value.length);
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (historyIdx > 0) {
+          historyIdx--;
+          textInput.value = history[historyIdx];
+        } else if (historyIdx === 0) {
+          historyIdx = -1;
+          textInput.value = draftText;
+        }
+        textInput.setSelectionRange(textInput.value.length, textInput.value.length);
+        return;
+      }
+    });
+
+    // Global Esc -> Stop speech, or minimize window if empty
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (isPlaying) {
+          triggerStop();
+        } else if (!textInput.value.trim()) {
+          if (window.pywebview?.api?.minimize) {
+            window.pywebview.api.minimize();
+          }
+        } else {
+          textInput.value = '';
+        }
+      }
+    });
+
+    // ── Фразы Soundboard ──────────────────────────────────────
+    function renderPhrases(phrases) {
+      chipsContainer.innerHTML = '';
+      if (!phrases || phrases.length === 0) {
+        chipsContainer.innerHTML = '<span class="text-[10px] text-white/20 italic select-none">Нет сохраненных фраз</span>';
+        return;
+      }
+
+      phrases.forEach((item, idx) => {
+        const colorClass = COLOR_CLASSES[item.color] || COLOR_CLASSES.sage;
+        
+        // Native <button> гарантирует кликабельность в Cocoa WebKit
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `chip-btn no-drag group inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[11px] font-medium cursor-pointer ${colorClass}`;
+        btn.setAttribute('style', '-webkit-app-region: no-drag !important; pointer-events: auto;');
+
+        const spanText = document.createElement('span');
+        spanText.className = 'pointer-events-none select-none';
+        spanText.textContent = item.text;
+        btn.appendChild(spanText);
+
+        const delBtn = document.createElement('span');
+        delBtn.textContent = '×';
+        delBtn.title = 'Удалить фразу';
+        delBtn.className = 'opacity-40 group-hover:opacity-100 hover:text-coral transition-opacity text-xs ml-0.5 px-0.5 leading-none select-none cursor-pointer';
+        delBtn.setAttribute('style', 'pointer-events: auto;');
+        delBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+          console.log('[UI] Delete phrase clicked:', idx);
+          deletePhrase(idx);
+        });
+        btn.appendChild(delBtn);
+
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+          console.log('[UI] Phrase button clicked: «' + item.text + '»');
+          playText(item.text);
+        });
+
+        chipsContainer.appendChild(btn);
+      });
+    }
+
+    async function loadPhrases() {
+      if (window.pywebview?.api?.get_phrases) {
+        try {
+          const list = await window.pywebview.api.get_phrases();
+          console.log('[UI] Loaded phrases from Python:', list);
+          renderPhrases(list || []);
+          return;
+        } catch (err) {
+          console.error('[UI] Failed to get phrases:', err);
+        }
+      }
+      renderPhrases([]);
+    }
+
+    async function deletePhrase(index) {
+      if (window.pywebview?.api?.delete_phrase) {
+        try {
+          const updated = await window.pywebview.api.delete_phrase(index);
+          renderPhrases(updated);
+        } catch (err) {
+          console.error('[UI] Delete phrase failed:', err);
+        }
+      }
+    }
+
+    addPhraseBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const text = textInput.value.trim();
+      if (!text) return;
+      if (window.pywebview?.api?.add_phrase) {
+        try {
+          const updated = await window.pywebview.api.add_phrase(text);
+          renderPhrases(updated);
+        } catch (err) {
+          console.error('[UI] Add phrase failed:', err);
+        }
+      }
+    });
+
+    // ── Индикатор статуса BlackHole ───────────────────────────
+    function updateBHIndicator(isReady) {
+      if (isReady) {
+        bhDot.className = 'pulse-dot w-1.5 h-1.5 rounded-full bg-sage inline-block';
+        bhLabel.textContent = 'BlackHole Ready';
+        bhLabel.className = 'text-[10px] text-sage font-medium tracking-tight select-none';
+      } else {
+        bhDot.className = 'w-1.5 h-1.5 rounded-full bg-red-400 inline-block';
+        bhLabel.textContent = 'BlackHole Missing';
+        bhLabel.className = 'text-[10px] text-red-400 font-medium tracking-tight select-none';
+      }
+    }
+
+    // ── Инициализация ─────────────────────────────────────────
+    let isInitialized = false;
+
+    async function initApp() {
+      if (isInitialized) return;
+      isInitialized = true;
+      console.log('[UI] initApp running...');
+
+      textInput.focus();
+      await loadPhrases();
+
+      if (window.pywebview?.api?.get_status) {
+        try {
+          const status = await window.pywebview.api.get_status();
+          console.log('[UI] Audio status:', status);
+          updateBHIndicator(status.blackhole_ready);
+        } catch (e) {
+          console.error('[UI] get_status error:', e);
+        }
+      }
+    }
+
+    window.addEventListener('pywebviewready', initApp);
+
+    // Если pywebviewready уже отработал до привязки обработчика:
+    if (window.pywebview && window.pywebview.api && Object.keys(window.pywebview.api).length > 0) {
+      initApp();
+    } else {
+      setTimeout(() => {
+        if (!isInitialized) initApp();
+      }, 300);
+    }
+  </script>
+</body>
+</html>

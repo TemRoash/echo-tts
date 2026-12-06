@@ -1,0 +1,27 @@
+# Окружение и кэш Python
+venv/
+ENV/
+env/
+*.pyc
+__pycache__/
+
+# Сборки PyInstaller
+build/
+dist/
+*.spec
+
+# Системные файлы macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Временные аудиофайлы и логи
+*.mp3
+*.wav
+*.aiff
+*.log
+
+# Локальные фразы пользователя
+phrases.json
+
+.pyinstaller/

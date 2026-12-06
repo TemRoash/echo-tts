@@ -1,0 +1,296 @@
+"""
+main.py — точка входа приложения «Эхо» TTS:
+- PyWebView фреймлесс HUD окно (стандартное поведение слоев окна, on_top=False)
+- Нативное плавное перетаскивание окна на macOS (AppKit)
+- Полнофункциональный JS-мост
+"""
+
+import asyncio
+import json
+import os
+import shutil
+import sys
+import threading
+import traceback
+import webview
+
+from engine import AudioEngine
+
+# Определение рабочей директории (поддержка запуска из исходников и из PyInstaller bundle)
+if getattr(sys, "frozen", False):
+    BASE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    if not os.path.exists(os.path.join(BASE_DIR, "web", "index.html")):
+        alt_res = os.path.join(os.path.dirname(BASE_DIR), "Resources")
+        if os.path.exists(os.path.join(alt_res, "web", "index.html")):
+            BASE_DIR = alt_res
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+INDEX_URL = f"file://{os.path.join(BASE_DIR, 'web', 'index.html')}"
+
+# Хранилище пользовательских фраз в Application Support для сохранения между запусками
+APP_DATA_DIR = os.path.expanduser("~/Library/Application Support/Echo")
+os.makedirs(APP_DATA_DIR, exist_ok=True)
+PHRASES_FILE = os.path.join(APP_DATA_DIR, "phrases.json")
+
+# Первичная инициализация phrases.json из шаблона проекта (если в App Support еще нет)
+if not os.path.exists(PHRASES_FILE):
+    src_phrases = os.path.join(BASE_DIR, "phrases.json")
+    if os.path.exists(src_phrases):
+        try:
+            shutil.copy(src_phrases, PHRASES_FILE)
+        except Exception:
+            pass
+
+
+def _load_phrases() -> list:
+    try:
+        if os.path.exists(PHRASES_FILE):
+            with open(PHRASES_FILE, encoding="utf-8") as f:
+                content = f.read().strip()
+                if not content:
+                    return []
+                data = json.loads(content)
+                if isinstance(data, list):
+                    return data
+    except Exception as e:
+        print(f"[Api] Ошибка загрузки фраз: {e}")
+
+    return []
+
+
+def _save_phrases(phrases: list):
+    try:
+        with open(PHRASES_FILE, "w", encoding="utf-8") as f:
+            json.dump(phrases, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[Api] Ошибка сохранения фраз: {e}")
+
+
+# ---------------------------------------------------------------------------
+# JS API
+# ---------------------------------------------------------------------------
+
+class Api:
+    def __init__(self):
+        self.engine = AudioEngine()
+        self._engine = self.engine
+        self.window: webview.Window | None = None
+        self._window: webview.Window | None = None
+        self._is_visible = True
+
+        # Неблокирующие коллбэки обновления интерфейса
+        self.engine.on_speaking_start = self._on_start
+        self.engine.on_speaking_done  = self._on_done
+
+    def _safe_eval_js(self, script: str):
+        win = self.window or self._window
+        if not win:
+            return
+        def _run():
+            try:
+                win.evaluate_js(script)
+            except Exception:
+                pass
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_start(self):
+        self._safe_eval_js("if (window.setPlayingState) setPlayingState(true);")
+
+    def _on_done(self):
+        self._safe_eval_js("if (window.setPlayingState) setPlayingState(false);")
+
+    # ── Синтез речи ─────────────────────────────────────────────────────────
+
+    def speak(self, text, *args, **kwargs):
+        """Максимально устойчивый метод вызова синтеза речи с расширенным логированием."""
+        print(f"[DEBUG API] Received speak call: text='{text}', args={args}, kwargs={kwargs}")
+
+        # Поддержка передачи аргументов как словаря (payload) или позиционных параметров
+        if isinstance(text, dict):
+            data = text
+            text = data.get("text", "")
+            voice = data.get("voice", "en-US-AndrewMultilingualNeural")
+            rate = data.get("rate", 0)
+            pitch = data.get("pitch", 0)
+            hp_vol = float(data.get("hp_vol", data.get("vol_headphones", 1.0)))
+            bh_vol = float(data.get("bh_vol", data.get("vol_cable", 1.0)))
+            translate = bool(data.get("translate", data.get("translate_to_en", False)))
+        else:
+            if not text or not str(text).strip():
+                return {"status": "empty_text"}
+            voice = kwargs.get("voice", args[0] if len(args) > 0 else "en-US-AndrewMultilingualNeural")
+            rate = kwargs.get("rate", args[1] if len(args) > 1 else 0)
+            pitch = kwargs.get("pitch", args[2] if len(args) > 2 else 0)
+            hp_vol = float(kwargs.get("hp_vol", args[3] if len(args) > 3 else 1.0))
+            bh_vol = float(kwargs.get("bh_vol", args[4] if len(args) > 4 else 1.0))
+            translate = bool(kwargs.get("translate", args[5] if len(args) > 5 else False))
+
+        if not text or not str(text).strip():
+            return {"status": "empty_text"}
+
+        def _worker():
+            try:
+                print(f"[DEBUG TTS] Starting synthesis for: '{text}' with voice {voice}")
+                asyncio.run(
+                    self.engine.synthesize_and_play(
+                        text=str(text),
+                        voice=str(voice),
+                        rate=rate,
+                        pitch=pitch,
+                        hp_vol=hp_vol,
+                        bh_vol=bh_vol,
+                        translate=translate,
+                    )
+                )
+                print("[DEBUG TTS] Playback finished successfully.")
+            except Exception as e:
+                print("[ERROR TTS Worker] Exception during speech playback:")
+                traceback.print_exc()
+            finally:
+                win = getattr(self, "window", None) or getattr(self, "_window", None)
+                if win:
+                    try:
+                        win.evaluate_js("if (window.setPlayingState) setPlayingState(false);")
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"status": "started"}
+
+    def stop(self):
+        print("[DEBUG API] stop called")
+        self.engine.stop()
+        self._on_done()
+        return True
+
+    # ── Плавное нативное перемещение окна на macOS ─────────────────────────
+
+    def move_by(self, dx: int, dy: int):
+        """Плавное перемещение окна на главном потоке Cocoa через AppHelper."""
+        win = self.window or self._window
+        if not win:
+            return True
+
+        def _do_move():
+            try:
+                native_win = getattr(win, "native", None)
+                if native_win:
+                    import AppKit
+                    origin = native_win.frame().origin
+                    native_win.setFrameOrigin_(AppKit.NSPoint(origin.x + dx, origin.y - dy))
+                else:
+                    win.move(int(win.x + dx), int(win.y + dy))
+            except Exception:
+                pass
+
+        try:
+            from PyObjCTools import AppHelper
+            AppHelper.callAfter(_do_move)
+        except Exception:
+            _do_move()
+
+        return True
+
+    # ── Управление окном ────────────────────────────────────────────────────
+
+    def minimize(self):
+        def _min():
+            import time
+            time.sleep(0.02)
+            win = self.window or self._window
+            if win:
+                try:
+                    win.minimize()
+                    self._is_visible = False
+                except Exception:
+                    pass
+        threading.Thread(target=_min, daemon=True).start()
+        return True
+
+    def close_app(self):
+        """Безопасное мгновенное закрытие без блокировки WebKit транзакции."""
+        def _exit():
+            import time
+            time.sleep(0.04)
+            self.engine.stop()
+            win = self.window or self._window
+            if win:
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+            import os
+            os._exit(0)
+
+        threading.Thread(target=_exit, daemon=True).start()
+        return True
+
+    # ── Статус ──────────────────────────────────────────────────────────────
+
+    def get_status(self) -> dict:
+        return {
+            "blackhole_ready": self.engine.blackhole_idx is not None,
+            "blackhole_index": self.engine.blackhole_idx,
+            "default_output":  getattr(self.engine, "default_out", "default"),
+        }
+
+    # ── Soundboard / Phrases ────────────────────────────────────────────────
+
+    def get_phrases(self) -> list:
+        phrases = _load_phrases()
+        print(f"[Api] get_phrases -> {len(phrases)} фраз")
+        return phrases
+
+    def add_phrase(self, text: str) -> list:
+        if not text or not text.strip():
+            return _load_phrases()
+        phrases = _load_phrases()
+        colors = ["sage", "lavender", "sand", "coral"]
+        phrases.append({
+            "text":  text.strip(),
+            "color": colors[len(phrases) % len(colors)],
+        })
+        _save_phrases(phrases)
+        print(f"[Api] add_phrase: «{text.strip()}» (всего: {len(phrases)})")
+        return phrases
+
+    def delete_phrase(self, index: int) -> list:
+        phrases = _load_phrases()
+        if 0 <= index < len(phrases):
+            removed = phrases.pop(index)
+            _save_phrases(phrases)
+            print(f"[Api] delete_phrase: #{index} «{removed.get('text')}»")
+        return phrases
+
+
+# ---------------------------------------------------------------------------
+# Запуск
+# ---------------------------------------------------------------------------
+
+def main():
+    api = Api()
+
+    window = webview.create_window(
+        title            = "Эхо",
+        url              = INDEX_URL,
+        js_api           = api,
+        width            = 600,
+        height           = 330,
+        resizable        = False,
+        frameless        = True,
+        easy_drag        = False,
+        on_top           = False,
+        transparent      = True,
+        background_color = "#000000",
+    )
+
+    api.window = window
+    api._window = window
+
+    # Чистовой запуск: debug=False отключает DevTools / Web Inspector
+    webview.start(debug=False)
+
+
+if __name__ == "__main__":
+    main()
