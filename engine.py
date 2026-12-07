@@ -365,17 +365,19 @@ def _trim_silence(
     return np.ascontiguousarray(data[start:end], dtype=np.float32)
 
 
-def _apply_micro_fade(data: np.ndarray, fade_samples: int = 192) -> np.ndarray:
-    """Сглаживает начало и конец аудио (micro-fade), чтобы избежать щелчков на стыках."""
+def _apply_micro_fade(data: np.ndarray, samplerate: int = 24000, fade_ms: float = 10.0) -> np.ndarray:
+    """Сглаживает начало и конец аудио 10 мс окном Ханна (полукосинус) против щелчков."""
     n = len(data)
     if n <= 1:
         return data
+    fade_samples = max(1, int(samplerate * (fade_ms / 1000.0)))
     actual_fade = min(fade_samples, n // 2)
     if actual_fade <= 0:
         return data
     out = np.array(data, dtype=np.float32, copy=True)
-    fade_in = np.linspace(0.0, 1.0, actual_fade, dtype=np.float32)
-    fade_out = np.linspace(1.0, 0.0, actual_fade, dtype=np.float32)
+    t = np.linspace(0.0, np.pi, actual_fade, dtype=np.float32)
+    fade_in = (0.5 * (1.0 - np.cos(t))).astype(np.float32)
+    fade_out = (0.5 * (1.0 + np.cos(t))).astype(np.float32)
     if out.ndim == 1:
         out[:actual_fade] *= fade_in
         out[-actual_fade:] *= fade_out
@@ -385,8 +387,24 @@ def _apply_micro_fade(data: np.ndarray, fade_samples: int = 192) -> np.ndarray:
     return out
 
 
+def _resample_stereo(data: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    """Лёгкий ресэмплинг стерео-массива NumPy (например 24000 -> 48000 Hz) без тяжёлых зависимостей."""
+    if src_sr == dst_sr or len(data) <= 1 or src_sr <= 0 or dst_sr <= 0:
+        return np.ascontiguousarray(data, dtype=np.float32)
+    src_len = len(data)
+    dst_len = max(1, int(round(src_len * (float(dst_sr) / float(src_sr)))))
+    x_old = np.linspace(0.0, float(src_len - 1), num=src_len, dtype=np.float64)
+    x_new = np.linspace(0.0, float(src_len - 1), num=dst_len, dtype=np.float64)
+    if data.ndim == 1:
+        mono = np.interp(x_new, x_old, data).astype(np.float32)
+        return np.ascontiguousarray(np.column_stack((mono, mono)), dtype=np.float32)
+    ch0 = np.interp(x_new, x_old, data[:, 0]).astype(np.float32)
+    ch1 = np.interp(x_new, x_old, data[:, 1] if data.shape[1] > 1 else data[:, 0]).astype(np.float32)
+    return np.ascontiguousarray(np.column_stack((ch0, ch1)), dtype=np.float32)
+
+
 def _decode_and_process_audio(raw_bytes: bytes) -> tuple[np.ndarray, int]:
-    """Декодирует MP3 из памяти (с fallback на tempfile), обрезает тишину и применяет micro-fade."""
+    """Декодирует MP3 из памяти (с fallback на tempfile), обрезает тишину и применяет 10 мс Hann fade."""
     try:
         data, samplerate = sf.read(io.BytesIO(raw_bytes), dtype="float32")
     except Exception:
@@ -408,9 +426,10 @@ def _decode_and_process_audio(raw_bytes: bytes) -> tuple[np.ndarray, int]:
     else:
         data = np.ascontiguousarray(data, dtype=np.float32)
 
+    sr_int = int(samplerate)
     data = _trim_silence(data, threshold_db=-45.0, pad_samples=240)
-    data = _apply_micro_fade(data, fade_samples=192)
-    return data, int(samplerate)
+    data = _apply_micro_fade(data, samplerate=sr_int, fade_ms=10.0)
+    return data, sr_int
 
 
 # ---------------------------------------------------------------------------
@@ -449,16 +468,37 @@ class _AudioChannel:
         self.fade_done_event = threading.Event()
         self.fade_done_event.set()
         self.last_active_time = time.monotonic()
+        self._last_sample = np.zeros(2, dtype=np.float32)
+        self._underrun_fade_len = max(1, int(samplerate * 0.008))  # 8 мс защитный fade-out при underrun
         self._closed = False
 
+        # Pre-roll 30 мс тишины на macOS перед стартом, чтобы динамики просыпались без щелчка
+        if sys.platform == "darwin":
+            pre_roll = np.zeros((max(1, int(samplerate * 0.030)), 2), dtype=np.float32)
+            self.chunks.append((pre_roll, None))
+
         t0 = time.time()
-        self.stream = sd.OutputStream(
-            device=device,
-            channels=2,
-            samplerate=samplerate,
-            dtype="float32",
-            callback=self._callback,
-        )
+        stream_kwargs = {
+            "device": device,
+            "channels": 2,
+            "samplerate": samplerate,
+            "dtype": "float32",
+            "callback": self._callback,
+            "latency": "high",
+        }
+        if sys.platform == "darwin":
+            stream_kwargs["blocksize"] = 1024
+
+        try:
+            self.stream = sd.OutputStream(**stream_kwargs)
+        except Exception:
+            self.stream = sd.OutputStream(
+                device=device,
+                channels=2,
+                samplerate=samplerate,
+                dtype="float32",
+                callback=self._callback,
+            )
         self.stream.start()
         _log(f"[AudioOut] {self.name} OutputStream (dev=#{device}, {samplerate} Hz) открыт за {time.time() - t0:.3f}с")
 
@@ -489,6 +529,7 @@ class _AudioChannel:
                         outdata[written : written + take] = (
                             chunk_arr[self.pos : self.pos + take] * ramp[:, np.newaxis]
                         )
+                        self._last_sample = outdata[written + take - 1].copy()
                         self.fade_remaining -= take
                         self.pos += take
                         written += take
@@ -503,6 +544,7 @@ class _AudioChannel:
                         # Кривая доведена до 0.0: только теперь сбрасываем оставшиеся чанки очереди
                         self.fading_out = False
                         self.fade_remaining = 0
+                        self._last_sample.fill(0.0)
                         for _, ev in self.chunks:
                             if ev is not None:
                                 ev.set()
@@ -512,6 +554,7 @@ class _AudioChannel:
                         break
                 else:
                     outdata[written : written + take] = chunk_arr[self.pos : self.pos + take]
+                    self._last_sample = outdata[written + take - 1].copy()
                     self.pos += take
                     written += take
                     if self.pos >= len(chunk_arr):
@@ -519,6 +562,15 @@ class _AudioChannel:
                         self.pos = 0
                         if done_ev is not None:
                             done_ev.set()
+
+            # Защита от щелчка при underrun: если очередь опустела с ненулевым уровнем, плавно сводим в 0
+            if written < frames and not self.chunks and float(np.max(np.abs(self._last_sample))) > 1e-5:
+                tail_n = min(frames - written, self._underrun_fade_len)
+                if tail_n > 0:
+                    t = np.linspace(0.0, np.pi, tail_n, dtype=np.float32)
+                    ramp = (0.5 * (1.0 + np.cos(t))).astype(np.float32)
+                    outdata[written : written + tail_n] = self._last_sample * ramp[:, np.newaxis]
+                self._last_sample.fill(0.0)
 
             if self.fading_out and not self.chunks:
                 self.fading_out = False
@@ -622,21 +674,21 @@ class AsyncCrossThreadLock:
 class AudioEngine:
 
     def __init__(self):
-        self.hp_device, self.bh_device = self._find_devices()
-        self.blackhole_idx: int | None = self.bh_device
+        self._state_lock = threading.Lock()
+        self._devices_ready: bool = False
+        self._init_event = threading.Event()
+        self.hp_device: int | None = None
+        self.bh_device: int | None = None
+        self.blackhole_idx: int | None = None
         self.default_out: str = "default"
-
-        cable_label = "VB-Cable" if sys.platform == "win32" else "BlackHole 2ch"
-        if self.bh_device is not None:
-            _log(f"[Engine] {cable_label} → #{self.bh_device}, HP → #{self.hp_device}")
-        else:
-            _log(f"[Engine] {cable_label} не обнаружен (вывод только в наушники HP → #{self.hp_device})")
+        self._hp_samplerate: int | None = None
+        self._bh_samplerate: int | None = None
+        self._device_samplerates: dict[int, int] = {}
 
         # UI Коллбэки
         self.on_speaking_start: Callable | None = None
         self.on_speaking_done: Callable | None = None
 
-        self._state_lock = threading.Lock()
         self._session_id: int = 0
         self._active_tasks: list[tuple[asyncio.AbstractEventLoop, asyncio.Task]] = []
         self._active_queues: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
@@ -656,7 +708,104 @@ class AudioEngine:
         self._is_speaking = False
         self._shutdown = False
 
+        threading.Thread(target=self._init_devices_worker, daemon=True, name="EchoAudioInit").start()
         threading.Thread(target=self._idle_watchdog, daemon=True).start()
+
+    def _init_devices_worker(self):
+        """Фоновое сканирование аудиоустройств без блокировки GUI-потока при старте."""
+        t0 = time.time()
+        try:
+            hp_idx, bh_idx = self._find_devices()
+            hp_sr = self._pick_device_samplerate(hp_idx) if hp_idx is not None else None
+            bh_sr = self._pick_device_samplerate(bh_idx) if bh_idx is not None else None
+        except Exception as err:
+            _log(f"[Startup] Ошибка фоновой инициализации аудиоустройств: {err}")
+            hp_idx, bh_idx, hp_sr, bh_sr = None, None, None, None
+
+        with self._state_lock:
+            self.hp_device = hp_idx
+            self.bh_device = bh_idx
+            self.blackhole_idx = bh_idx
+            self._hp_samplerate = hp_sr
+            self._bh_samplerate = bh_sr
+            self._devices_ready = True
+
+        self._init_event.set()
+        scan_ms = (time.time() - t0) * 1000.0
+        cable_label = "VB-Cable" if sys.platform == "win32" else "BlackHole 2ch"
+        if bh_idx is not None:
+            _log(
+                f"[Startup] Опрос устройств завершён за {scan_ms:.0f} мс: "
+                f"{cable_label} → #{bh_idx} ({bh_sr} Hz), HP → #{hp_idx} ({hp_sr} Hz)"
+            )
+        else:
+            _log(
+                f"[Startup] Опрос устройств завершён за {scan_ms:.0f} мс: "
+                f"{cable_label} не обнаружен, HP → #{hp_idx} ({hp_sr} Hz)"
+            )
+
+    def get_cached_status(self) -> dict:
+        """Мгновенно возвращает кэшированный статус без опроса аудиоустройств."""
+        with self._state_lock:
+            ready = self._devices_ready
+            bh_idx = self.blackhole_idx
+        if not ready:
+            return {
+                "status": "initializing",
+                "initializing": True,
+                "blackhole_ready": False,
+                "blackhole_index": None,
+                "default_output": getattr(self, "default_out", "default"),
+                "platform": sys.platform,
+            }
+        return {
+            "status": "ready" if bh_idx is not None else "missing",
+            "initializing": False,
+            "blackhole_ready": bh_idx is not None,
+            "blackhole_index": bh_idx,
+            "default_output": getattr(self, "default_out", "default"),
+            "platform": sys.platform,
+        }
+
+    def _pick_device_samplerate(self, dev_idx: int | None, fallback_sr: int = 24000) -> int:
+        """Подбирает нативную/поддерживаемую частоту дискретизации устройства с кэшированием."""
+        if dev_idx is None or dev_idx < 0:
+            return 48000 if sys.platform == "darwin" else fallback_sr
+
+        cached = self._device_samplerates.get(dev_idx)
+        if cached is not None:
+            return cached
+
+        default_sr = 48000 if sys.platform == "darwin" else fallback_sr
+        try:
+            info = sd.query_devices(dev_idx)
+            raw_sr = info.get("default_samplerate")
+            if raw_sr and float(raw_sr) > 0:
+                default_sr = int(round(float(raw_sr)))
+        except Exception:
+            pass
+
+        candidates = (
+            [48000, default_sr, 44100, fallback_sr]
+            if sys.platform == "darwin"
+            else [default_sr, 48000, 44100, fallback_sr]
+        )
+        seen: list[int] = []
+        for sr in candidates:
+            if sr > 0 and sr not in seen:
+                seen.append(sr)
+
+        chosen = default_sr
+        for sr in seen:
+            try:
+                sd.check_output_settings(device=dev_idx, channels=2, samplerate=sr, dtype="float32")
+                chosen = sr
+                break
+            except Exception:
+                continue
+
+        self._device_samplerates[dev_idx] = chosen
+        return chosen
 
     @property
     def session_id(self) -> int:
@@ -675,6 +824,31 @@ class AudioEngine:
             _log(f"[Engine] Ошибка опроса аудиоустройств: {e}")
             return None, None
 
+        hostapi_names: dict[int, str] = {}
+        try:
+            for h_idx, h_info in enumerate(sd.query_hostapis()):
+                hostapi_names[h_idx] = str(h_info.get("name", "")).lower()
+        except Exception:
+            pass
+
+        def _win_hostapi_rank(hostapi_idx: int | None) -> int:
+            name = hostapi_names.get(hostapi_idx if hostapi_idx is not None else -1, "")
+            if "wasapi" in name:
+                return 0
+            if "directsound" in name:
+                return 1
+            if "mme" in name:
+                return 2
+            if "wdm-ks" in name or "wdm" in name:
+                return 99
+            return 10
+
+        def _is_virtual_cable(name: str) -> bool:
+            if sys.platform == "win32":
+                low = name.lower()
+                return "cable input" in low or "vb-audio virtual cable" in low
+            return "BlackHole 2ch" in name
+
         hp_idx = None
         try:
             def_dev = sd.default.device
@@ -682,15 +856,10 @@ class AudioEngine:
             if raw_out is not None:
                 cand = int(raw_out)
                 if 0 <= cand < len(devices) and devices[cand].get("max_output_channels", 0) > 0:
-                    hp_idx = cand
+                    if sys.platform != "win32" or _win_hostapi_rank(devices[cand].get("hostapi")) < 99:
+                        hp_idx = cand
         except Exception:
             hp_idx = None
-
-        def _is_virtual_cable(name: str) -> bool:
-            if sys.platform == "win32":
-                low = name.lower()
-                return "cable input" in low or "vb-audio virtual cable" in low
-            return "BlackHole 2ch" in name
 
         bh_candidates = []
         for idx, dev in enumerate(devices):
@@ -699,25 +868,40 @@ class AudioEngine:
 
         bh_idx = None
         if bh_candidates:
-            if sys.platform == "win32" and hp_idx is not None:
-                hp_hostapi = devices[hp_idx].get("hostapi")
-                for idx, dev in bh_candidates:
-                    if dev.get("hostapi") == hp_hostapi:
-                        bh_idx = idx
-                        break
-            if bh_idx is None:
+            if sys.platform == "win32":
+                hp_hostapi = devices[hp_idx].get("hostapi") if hp_idx is not None else None
+                non_wdm = [
+                    (idx, dev)
+                    for idx, dev in bh_candidates
+                    if _win_hostapi_rank(dev.get("hostapi")) < 99
+                ]
+                pool = non_wdm if non_wdm else bh_candidates
+                pool.sort(
+                    key=lambda item: (
+                        _win_hostapi_rank(item[1].get("hostapi")),
+                        0 if item[1].get("hostapi") == hp_hostapi else 1,
+                        item[0],
+                    )
+                )
+                bh_idx = pool[0][0]
+            else:
                 bh_idx = bh_candidates[0][0]
 
-        # Безопасный фолбэк, если sd.default.device[1] на Windows вернул None или < 0
+        # Безопасный фолбэк, если sd.default.device[1] на Windows вернул None, < 0 или WDM-KS
         if hp_idx is None:
-            for idx, dev in enumerate(devices):
-                if (
-                    dev.get("max_output_channels", 0) > 0
-                    and idx != bh_idx
-                    and not _is_virtual_cable(str(dev.get("name", "")))
-                ):
-                    hp_idx = idx
-                    break
+            hp_candidates = [
+                (idx, dev)
+                for idx, dev in enumerate(devices)
+                if dev.get("max_output_channels", 0) > 0
+                and idx != bh_idx
+                and not _is_virtual_cable(str(dev.get("name", "")))
+            ]
+            if hp_candidates:
+                if sys.platform == "win32":
+                    hp_candidates.sort(
+                        key=lambda item: (_win_hostapi_rank(item[1].get("hostapi")), item[0])
+                    )
+                hp_idx = hp_candidates[0][0]
 
         return hp_idx, bh_idx
 
@@ -736,8 +920,11 @@ class AudioEngine:
                         ch.close()
                         setattr(self, attr, None)
 
-    def _ensure_channels(self, samplerate: int):
-        """Открывает или обновляет постоянные каналы HP и BlackHole (учитывая смену устройства вывода)."""
+    def _ensure_channels(self, src_samplerate: int):
+        """Открывает или обновляет постоянные каналы HP и виртуального кабеля в рабочем потоке."""
+        if not self._devices_ready:
+            self._init_event.wait(timeout=5.0)
+
         try:
             raw_cur = sd.default.device[1]
             if raw_cur is None or int(raw_cur) < 0:
@@ -747,35 +934,50 @@ class AudioEngine:
         except Exception:
             current_hp = self.hp_device
 
+        hp_target_sr = (
+            self._pick_device_samplerate(current_hp, fallback_sr=src_samplerate)
+            if current_hp is not None and current_hp >= 0
+            else src_samplerate
+        )
+        bh_target_sr = (
+            self._bh_samplerate
+            if self._bh_samplerate is not None
+            else (
+                self._pick_device_samplerate(self.bh_device, fallback_sr=src_samplerate)
+                if self.bh_device is not None and self.bh_device >= 0
+                else src_samplerate
+            )
+        )
+
         with self._channels_lock:
             if current_hp is not None and current_hp >= 0:
                 if (
                     self._hp_channel is None
                     or self._hp_channel.device != current_hp
-                    or self._hp_channel.samplerate != samplerate
+                    or self._hp_channel.samplerate != hp_target_sr
                 ):
                     if self._hp_channel is not None:
                         _log(
                             f"[AudioOut] Смена устройства/частоты HP: "
-                            f"dev #{self._hp_channel.device}->{current_hp}, {self._hp_channel.samplerate}->{samplerate}"
+                            f"dev #{self._hp_channel.device}->{current_hp}, {self._hp_channel.samplerate}->{hp_target_sr}"
                         )
                         self._hp_channel.trigger_fade_out()
                         self._hp_channel.wait_fade_done(timeout=0.10)
                         self._hp_channel.close()
                     self.hp_device = current_hp
-                    self._hp_channel = _AudioChannel(current_hp, samplerate, name="HP")
+                    self._hp_channel = _AudioChannel(current_hp, hp_target_sr, name="HP")
 
             if self.bh_device is not None and self.bh_device >= 0:
                 if (
                     self._bh_channel is None
                     or self._bh_channel.device != self.bh_device
-                    or self._bh_channel.samplerate != samplerate
+                    or self._bh_channel.samplerate != bh_target_sr
                 ):
                     if self._bh_channel is not None:
                         self._bh_channel.trigger_fade_out()
                         self._bh_channel.wait_fade_done(timeout=0.10)
                         self._bh_channel.close()
-                    self._bh_channel = _AudioChannel(self.bh_device, samplerate, name="BH")
+                    self._bh_channel = _AudioChannel(self.bh_device, bh_target_sr, name="BH")
 
             return self._hp_channel, self._bh_channel
 
@@ -1537,6 +1739,15 @@ class AudioEngine:
 
                         hp_ch, bh_ch = self._ensure_channels(samplerate)
 
+                        resampled_cache: dict[int, np.ndarray] = {}
+
+                        def _for_channel(target_sr: int) -> np.ndarray:
+                            if target_sr not in resampled_cache:
+                                resampled_cache[target_sr] = _resample_stereo(
+                                    data, samplerate, target_sr
+                                )
+                            return resampled_cache[target_sr]
+
                         if first_sound:
                             first_sound = False
                             _log(f"[Consumer] ▶ TTFA (первый звук): {time.time() - t_start:.2f} сек.")
@@ -1547,20 +1758,22 @@ class AudioEngine:
                                     pass
 
                         if hp_ch is not None:
+                            hp_arr = _for_channel(hp_ch.samplerate)
                             d_hp = (
-                                np.ascontiguousarray(data * hp_vol_f, dtype=np.float32)
+                                np.ascontiguousarray(hp_arr * hp_vol_f, dtype=np.float32)
                                 if hp_vol_f > 0
-                                else np.zeros_like(data)
+                                else np.zeros_like(hp_arr)
                             )
                             ev_hp = threading.Event()
                             hp_ch.enqueue(d_hp, ev_hp)
                             pending_events.append(ev_hp)
 
                         if bh_ch is not None:
+                            bh_arr = _for_channel(bh_ch.samplerate)
                             d_bh = (
-                                np.ascontiguousarray(data * bh_vol_f, dtype=np.float32)
+                                np.ascontiguousarray(bh_arr * bh_vol_f, dtype=np.float32)
                                 if bh_vol_f > 0
-                                else np.zeros_like(data)
+                                else np.zeros_like(bh_arr)
                             )
                             ev_bh = threading.Event()
                             bh_ch.enqueue(d_bh, ev_bh)
@@ -1568,19 +1781,20 @@ class AudioEngine:
 
                         chunks_enqueued += 1
 
-                    # В конце обычной фразы дописываем 200 мс тишины (нулей) для полного сброса CoreAudio
+                    # В конце обычной фразы дописываем 200 мс тишины (нулей) для полного сброса буфера вывода
                     if chunks_enqueued > 0 and self.session_id == my_session_id:
-                        tail_silence = np.zeros((int(last_sr * 0.20), 2), dtype=np.float32)
                         with self._channels_lock:
                             hp_ch = self._hp_channel
                             bh_ch = self._bh_channel
                         if hp_ch is not None:
                             ev_t_hp = threading.Event()
-                            hp_ch.enqueue(tail_silence, ev_t_hp)
+                            hp_tail = np.zeros((int(hp_ch.samplerate * 0.20), 2), dtype=np.float32)
+                            hp_ch.enqueue(hp_tail, ev_t_hp)
                             pending_events.append(ev_t_hp)
                         if bh_ch is not None:
                             ev_t_bh = threading.Event()
-                            bh_ch.enqueue(tail_silence, ev_t_bh)
+                            bh_tail = np.zeros((int(bh_ch.samplerate * 0.20), 2), dtype=np.float32)
+                            bh_ch.enqueue(bh_tail, ev_t_bh)
                             pending_events.append(ev_t_bh)
 
                     # Ждём пока аппаратные callback'и доиграют последний чанк + 200 мс тишины

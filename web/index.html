@@ -749,13 +749,17 @@
       console.error('[UI] Initial label fallback error:', e);
     }
 
-    function updateBHIndicator(isReady, cableName) {
+    function updateBHIndicator(state, cableName) {
       try {
         if (cableName) {
           virtualCableName = cableName;
         }
         if (!bhDot || !bhLabel) return;
-        if (isReady) {
+        if (state === 'initializing') {
+          bhDot.className = 'pulse-dot w-1.5 h-1.5 rounded-full bg-white/40 inline-block';
+          bhLabel.textContent = `${virtualCableName}...`;
+          bhLabel.className = 'text-[10px] text-white/50 font-medium tracking-tight select-none';
+        } else if (state === true || state === 'ready') {
           bhDot.className = 'pulse-dot w-1.5 h-1.5 rounded-full bg-sage inline-block';
           bhLabel.textContent = `${virtualCableName} Ready`;
           bhLabel.className = 'text-[10px] text-sage font-medium tracking-tight select-none';
@@ -772,6 +776,36 @@
     // ── Инициализация ─────────────────────────────────────────
     let appInitialized = false;
     let initInFlight = false;
+    let statusPollTimer = null;
+
+    async function refreshAudioStatus() {
+      if (!window.pywebview?.api?.get_status) return;
+      try {
+        const status = await window.pywebview.api.get_status();
+        console.log('[UI] Audio status:', status);
+        const cableName = status?.platform === 'win32' ? 'VB-Cable' : 'BlackHole';
+        virtualCableName = cableName;
+        const bhStatusEl = document.getElementById('bh-status');
+        if (bhStatusEl) {
+          bhStatusEl.title = `Статус аудиокабеля ${cableName}`;
+        }
+        const volBhLabel = document.getElementById('vol-bh-label');
+        if (volBhLabel) {
+          volBhLabel.textContent = cableName;
+        }
+
+        if (status?.status === 'initializing' || status?.initializing === true) {
+          updateBHIndicator('initializing', cableName);
+          clearTimeout(statusPollTimer);
+          statusPollTimer = setTimeout(refreshAudioStatus, 1000);
+        } else {
+          clearTimeout(statusPollTimer);
+          updateBHIndicator(Boolean(status?.blackhole_ready), cableName);
+        }
+      } catch (e) {
+        console.error('[UI] get_status error:', e);
+      }
+    }
 
     async function initApp() {
       if (appInitialized || initInFlight) return;
@@ -795,24 +829,7 @@
           console.error('[UI] loadPhrases error:', e);
         }
 
-        try {
-          const status = await window.pywebview.api.get_status();
-          console.log('[UI] Audio status:', status);
-          const cableName = status?.platform === 'win32' ? 'VB-Cable' : 'BlackHole';
-          virtualCableName = cableName;
-          const bhStatusEl = document.getElementById('bh-status');
-          if (bhStatusEl) {
-            bhStatusEl.title = `Статус аудиокабеля ${cableName}`;
-          }
-          const volBhLabel = document.getElementById('vol-bh-label');
-          if (volBhLabel) {
-            volBhLabel.textContent = cableName;
-          }
-          updateBHIndicator(Boolean(status?.blackhole_ready), cableName);
-        } catch (e) {
-          console.error('[UI] get_status error:', e);
-        }
-
+        await refreshAudioStatus();
         appInitialized = true;
       } finally {
         initInFlight = false;
