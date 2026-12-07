@@ -21,6 +21,15 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
+try:
+    import certifi
+    _ca_bundle = certifi.where()
+    if _ca_bundle:
+        os.environ.setdefault("SSL_CERT_FILE", _ca_bundle)
+        os.environ.setdefault("REQUESTS_CA_BUNDLE", _ca_bundle)
+except Exception:
+    pass
+
 from engine import AudioEngine, get_app_data_dir
 
 # Определение рабочей директории (поддержка запуска из исходников и из PyInstaller bundle)

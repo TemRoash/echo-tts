@@ -34,6 +34,7 @@ jobs:
         run: |
           pyinstaller --noconfirm --windowed --onedir --name Echo `
             --add-data "web;web" `
+            --collect-all certifi `
             --collect-all webview `
             --collect-all _sounddevice_data `
             --collect-all _soundfile_data `

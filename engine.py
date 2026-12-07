@@ -15,6 +15,7 @@ import io
 import os
 import re
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -22,6 +23,10 @@ import time
 from typing import Callable
 
 import aiohttp
+try:
+    import certifi
+except ImportError:
+    certifi = None
 import edge_tts
 import numpy as np
 import sounddevice as sd
@@ -36,6 +41,27 @@ for _stream in (sys.stdout, sys.stderr):
             _stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+if certifi is not None:
+    try:
+        _ca_bundle = certifi.where()
+        if _ca_bundle:
+            os.environ.setdefault("SSL_CERT_FILE", _ca_bundle)
+            os.environ.setdefault("REQUESTS_CA_BUNDLE", _ca_bundle)
+    except Exception:
+        pass
+
+
+def _create_ssl_context() -> ssl.SSLContext:
+    """Создаёт SSLContext с CA-бандлом certifi (актуально для Windows PyInstaller .exe)."""
+    if certifi is not None:
+        try:
+            ca_path = certifi.where()
+            if ca_path:
+                return ssl.create_default_context(cafile=ca_path)
+        except Exception:
+            pass
+    return ssl.create_default_context()
 
 # ---------------------------------------------------------------------------
 # Кроссплатформенный каталог данных и логирования (echo.log, phrases.json)
@@ -952,11 +978,16 @@ class AudioEngine:
 
             trans_session: aiohttp.ClientSession | None = None
             if translate:
+                trans_ssl_ctx = _create_ssl_context()
                 if is_persistent_loop:
                     trans_session = self._trans_sessions.get(loop)
                     if trans_session is None or trans_session.closed:
                         trans_conn = aiohttp.TCPConnector(
-                            family=socket.AF_INET, limit=4, keepalive_timeout=12, ttl_dns_cache=300
+                            family=socket.AF_INET,
+                            limit=4,
+                            keepalive_timeout=12,
+                            ttl_dns_cache=300,
+                            ssl=trans_ssl_ctx,
                         )
                         trans_session = aiohttp.ClientSession(
                             connector=trans_conn,
@@ -965,7 +996,11 @@ class AudioEngine:
                         self._trans_sessions[loop] = trans_session
                 else:
                     trans_conn = aiohttp.TCPConnector(
-                        family=socket.AF_INET, limit=4, keepalive_timeout=12, ttl_dns_cache=300
+                        family=socket.AF_INET,
+                        limit=4,
+                        keepalive_timeout=12,
+                        ttl_dns_cache=300,
+                        ssl=trans_ssl_ctx,
                     )
                     trans_session = aiohttp.ClientSession(
                         connector=trans_conn,
