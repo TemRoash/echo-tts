@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import sys
 import threading
+import time
 import traceback
 import webview
 
@@ -31,7 +32,7 @@ try:
 except Exception:
     pass
 
-from engine import AudioEngine, get_app_data_dir
+from engine import AudioEngine, _log, get_app_data_dir
 
 # Определение рабочей директории (поддержка запуска из исходников и из PyInstaller bundle)
 if getattr(sys, "frozen", False):
@@ -90,6 +91,7 @@ def _save_phrases(phrases: list):
 
 class Api:
     def __init__(self):
+        t0 = time.time()
         self.engine = AudioEngine()
         self._engine = self.engine
         self.window: webview.Window | None = None
@@ -107,6 +109,7 @@ class Api:
         # Неблокирующие коллбэки обновления интерфейса
         self.engine.on_speaking_start = self._on_start
         self.engine.on_speaking_done  = self._on_done
+        _log(f"[Startup] Api инициализирован за {(time.time() - t0) * 1000:.0f} мс")
 
     def _run_tts_loop(self):
         asyncio.set_event_loop(self._tts_loop)
@@ -264,12 +267,7 @@ class Api:
     # ── Статус ──────────────────────────────────────────────────────────────
 
     def get_status(self) -> dict:
-        return {
-            "blackhole_ready": self.engine.blackhole_idx is not None,
-            "blackhole_index": self.engine.blackhole_idx,
-            "default_output":  getattr(self.engine, "default_out", "default"),
-            "platform":        sys.platform,
-        }
+        return self.engine.get_cached_status()
 
     # ── Soundboard / Phrases ────────────────────────────────────────────────
 
