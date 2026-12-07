@@ -175,10 +175,10 @@
           <span class="wave-bar"></span>
         </div>
 
-        <!-- BlackHole status -->
-        <div id="bh-status" class="flex items-center gap-1.5" title="Статус аудиокабеля BlackHole">
-          <span id="bh-dot" class="pulse-dot w-1.5 h-1.5 rounded-full bg-sage inline-block"></span>
-          <span id="bh-label" class="text-[10px] text-sage font-medium tracking-tight">BlackHole</span>
+        <!-- Virtual audio cable status -->
+        <div id="bh-status" class="flex items-center gap-1.5" title="Статус виртуального аудиокабеля">
+          <span id="bh-dot" class="w-1.5 h-1.5 rounded-full bg-white/30 inline-block"></span>
+          <span id="bh-label" class="text-[10px] text-white/40 font-medium tracking-tight select-none">...</span>
         </div>
 
         <!-- Voice Selector (защищен от перетаскивания и залипания) -->
@@ -260,10 +260,10 @@
           style="-webkit-app-region: no-drag; pointer-events: auto;" class="no-drag w-full" />
       </div>
 
-      <!-- Vol BlackHole -->
+      <!-- Vol Virtual Cable -->
       <div class="flex flex-col gap-0.5 min-w-[62px] no-drag" style="-webkit-app-region: no-drag; pointer-events: auto;">
         <div class="flex justify-between text-[9px] text-white/40 font-medium uppercase tracking-wider select-none">
-          <span id="vol-bh-label">BlackHole</span>
+          <span id="vol-bh-label">...</span>
           <span id="vol-bh-val" class="text-coral font-mono">100%</span>
         </div>
         <input id="vol-bh-slider" type="range" min="0" max="100" value="100"
@@ -729,7 +729,10 @@
 
     // ── Индикатор статуса виртуального аудиокабеля ──────────
     let virtualCableName = 'BlackHole';
-    function updateBHIndicator(isReady) {
+    function updateBHIndicator(isReady, cableName) {
+      if (cableName) {
+        virtualCableName = cableName;
+      }
       if (isReady) {
         bhDot.className = 'pulse-dot w-1.5 h-1.5 rounded-full bg-sage inline-block';
         bhLabel.textContent = `${virtualCableName} Ready`;
@@ -756,18 +759,17 @@
         try {
           const status = await window.pywebview.api.get_status();
           console.log('[UI] Audio status:', status);
-          if (status.platform === 'win32') {
-            virtualCableName = 'VB-Cable';
-            const bhStatusEl = document.getElementById('bh-status');
-            if (bhStatusEl) {
-              bhStatusEl.title = 'Статус аудиокабеля VB-Cable';
-            }
-            const volBhLabel = document.getElementById('vol-bh-label');
-            if (volBhLabel) {
-              volBhLabel.textContent = 'VB-Cable';
-            }
+          const cableName = status.platform === 'win32' ? 'VB-Cable' : 'BlackHole';
+          virtualCableName = cableName;
+          const bhStatusEl = document.getElementById('bh-status');
+          if (bhStatusEl) {
+            bhStatusEl.title = `Статус аудиокабеля ${cableName}`;
           }
-          updateBHIndicator(status.blackhole_ready);
+          const volBhLabel = document.getElementById('vol-bh-label');
+          if (volBhLabel) {
+            volBhLabel.textContent = cableName;
+          }
+          updateBHIndicator(status.blackhole_ready, cableName);
         } catch (e) {
           console.error('[UI] get_status error:', e);
         }
