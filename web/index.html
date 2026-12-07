@@ -728,38 +728,77 @@
     });
 
     // ── Индикатор статуса виртуального аудиокабеля ──────────
-    let virtualCableName = 'BlackHole';
-    function updateBHIndicator(isReady, cableName) {
-      if (cableName) {
-        virtualCableName = cableName;
+    const isWindowsPlatform = /Win/i.test(navigator.userAgent || navigator.platform || '');
+    const defaultCableName = isWindowsPlatform ? 'VB-Cable' : 'BlackHole';
+    let virtualCableName = defaultCableName;
+
+    // Немедленный fallback по ОС, чтобы "..." никогда не зависали при старте
+    try {
+      const bhStatusEl = document.getElementById('bh-status');
+      if (bhStatusEl) {
+        bhStatusEl.title = `Статус аудиокабеля ${defaultCableName}`;
       }
-      if (isReady) {
-        bhDot.className = 'pulse-dot w-1.5 h-1.5 rounded-full bg-sage inline-block';
-        bhLabel.textContent = `${virtualCableName} Ready`;
-        bhLabel.className = 'text-[10px] text-sage font-medium tracking-tight select-none';
-      } else {
-        bhDot.className = 'w-1.5 h-1.5 rounded-full bg-red-400 inline-block';
-        bhLabel.textContent = `${virtualCableName} Missing`;
-        bhLabel.className = 'text-[10px] text-red-400 font-medium tracking-tight select-none';
+      const volBhLabel = document.getElementById('vol-bh-label');
+      if (volBhLabel) {
+        volBhLabel.textContent = defaultCableName;
+      }
+      if (bhLabel) {
+        bhLabel.textContent = defaultCableName;
+      }
+    } catch (e) {
+      console.error('[UI] Initial label fallback error:', e);
+    }
+
+    function updateBHIndicator(isReady, cableName) {
+      try {
+        if (cableName) {
+          virtualCableName = cableName;
+        }
+        if (!bhDot || !bhLabel) return;
+        if (isReady) {
+          bhDot.className = 'pulse-dot w-1.5 h-1.5 rounded-full bg-sage inline-block';
+          bhLabel.textContent = `${virtualCableName} Ready`;
+          bhLabel.className = 'text-[10px] text-sage font-medium tracking-tight select-none';
+        } else {
+          bhDot.className = 'w-1.5 h-1.5 rounded-full bg-red-400 inline-block';
+          bhLabel.textContent = `${virtualCableName} Missing`;
+          bhLabel.className = 'text-[10px] text-red-400 font-medium tracking-tight select-none';
+        }
+      } catch (e) {
+        console.error('[UI] updateBHIndicator error:', e);
       }
     }
 
     // ── Инициализация ─────────────────────────────────────────
-    let isInitialized = false;
+    let appInitialized = false;
+    let initInFlight = false;
 
     async function initApp() {
-      if (isInitialized) return;
-      isInitialized = true;
+      if (appInitialized || initInFlight) return;
+      if (!window.pywebview?.api?.get_phrases || !window.pywebview?.api?.get_status) {
+        return;
+      }
+
+      initInFlight = true;
       console.log('[UI] initApp running...');
 
-      textInput.focus();
-      await loadPhrases();
+      try {
+        try {
+          if (textInput) textInput.focus();
+        } catch (e) {
+          console.error('[UI] focus error:', e);
+        }
 
-      if (window.pywebview?.api?.get_status) {
+        try {
+          await loadPhrases();
+        } catch (e) {
+          console.error('[UI] loadPhrases error:', e);
+        }
+
         try {
           const status = await window.pywebview.api.get_status();
           console.log('[UI] Audio status:', status);
-          const cableName = status.platform === 'win32' ? 'VB-Cable' : 'BlackHole';
+          const cableName = status?.platform === 'win32' ? 'VB-Cable' : 'BlackHole';
           virtualCableName = cableName;
           const bhStatusEl = document.getElementById('bh-status');
           if (bhStatusEl) {
@@ -769,22 +808,36 @@
           if (volBhLabel) {
             volBhLabel.textContent = cableName;
           }
-          updateBHIndicator(status.blackhole_ready, cableName);
+          updateBHIndicator(Boolean(status?.blackhole_ready), cableName);
         } catch (e) {
           console.error('[UI] get_status error:', e);
         }
+
+        appInitialized = true;
+      } finally {
+        initInFlight = false;
       }
     }
 
     window.addEventListener('pywebviewready', initApp);
 
-    // Если pywebviewready уже отработал до привязки обработчика:
-    if (window.pywebview && window.pywebview.api && Object.keys(window.pywebview.api).length > 0) {
+    // Если pywebview.api уже доступен до навешивания обработчика — запускаем сразу,
+    // иначе ждём готовности моста мягким опросом без преждевременного выставления appInitialized
+    if (window.pywebview?.api) {
       initApp();
     } else {
-      setTimeout(() => {
-        if (!isInitialized) initApp();
-      }, 300);
+      let pollCount = 0;
+      const readyPoll = setInterval(() => {
+        pollCount += 1;
+        if (appInitialized || pollCount > 80) {
+          clearInterval(readyPoll);
+          return;
+        }
+        if (window.pywebview?.api) {
+          clearInterval(readyPoll);
+          initApp();
+        }
+      }, 100);
     }
   </script>
 </body>
