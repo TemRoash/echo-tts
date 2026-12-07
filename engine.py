@@ -25,7 +25,9 @@ import edge_tts
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
-from deep_translator import GoogleTranslator, MyMemoryTranslator
+from deep_translator import GoogleTranslator
+
+_CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
 
 # ---------------------------------------------------------------------------
 # Логирование в файл ~/Library/Application Support/Echo/echo.log
@@ -249,6 +251,38 @@ def _split_text(text: str) -> list[str]:
             chunks.append(buf)
 
     return [c for c in chunks if _has_speakable_chars(c)]
+
+
+def _split_translated_for_fast_start(
+    text: str, first_limit: int = 100, next_limit: int = 145
+) -> list[str]:
+    """Делит длинный перевод на короткий 1-й чанк (~80–100 симв.) и остаток по естественным границам."""
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= first_limit:
+        return [text] if _has_speakable_chars(text) else []
+
+    # Сначала проверяем естественные границы (. ; , :) в пределах first_limit
+    punct_re = re.compile(r"(?:[.;](?!\d)|(?<!\d)[,:](?!\d))")
+    window = text[: first_limit + 1]
+    split_pos = None
+    for m in punct_re.finditer(window):
+        end = m.end()
+        if end >= 25 and _has_speakable_chars(text[:end]):
+            split_pos = end
+
+    if split_pos is None:
+        space_pos = text.rfind(" ", 0, first_limit + 1)
+        if space_pos >= 25 and _has_speakable_chars(text[:space_pos]):
+            split_pos = space_pos
+        else:
+            split_pos = first_limit
+
+    head = text[:split_pos].strip()
+    tail = text[split_pos:].strip()
+    result = [head] if (head and _has_speakable_chars(head)) else []
+    if tail and _has_speakable_chars(tail):
+        result.extend(_split_long_piece(tail, limit=next_limit))
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -563,8 +597,11 @@ class AudioEngine:
 
         self._persistent_loops: set[asyncio.AbstractEventLoop] = set()
         self._loop_connectors: dict[asyncio.AbstractEventLoop, _ReusableTCPConnector] = {}
+        self._trans_sessions: dict[asyncio.AbstractEventLoop, aiohttp.ClientSession] = {}
 
         self._synth_lock = AsyncCrossThreadLock()
+        self._warmup_lock = AsyncCrossThreadLock()
+        self._warmup_tasks: list[tuple[asyncio.AbstractEventLoop, asyncio.Task]] = []
         self._is_speaking = False
         self._shutdown = False
 
@@ -720,6 +757,20 @@ class AudioEngine:
         """Мягкая остановка воспроизведения (20 мс fade-out) и отмена фоновых загрузок."""
         self._cancel_session(speaking=False, notify_done=notify_ui)
 
+    def shutdown(self):
+        """Быстрое завершение работы движка и отмена фоновых прогревов без блокировки выхода."""
+        self._shutdown = True
+        with self._state_lock:
+            warmup_tasks = list(self._warmup_tasks)
+            self._warmup_tasks.clear()
+        for loop, task in warmup_tasks:
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(task.cancel)
+            except Exception:
+                pass
+        self._cancel_session(speaking=False, notify_done=False)
+
     async def synthesize_and_play(
         self,
         text,
@@ -795,17 +846,31 @@ class AudioEngine:
 
             loop = asyncio.get_running_loop()
             is_persistent_loop = loop in self._persistent_loops
+
+            async def _create_tts_connector() -> _ReusableTCPConnector:
+                return _ReusableTCPConnector(
+                    family=socket.AF_INET, limit=4, keepalive_timeout=12, ttl_dns_cache=300
+                )
+
             if is_persistent_loop:
                 connector = self._loop_connectors.get(loop)
                 if connector is None or connector.closed:
-                    connector = _ReusableTCPConnector(
-                        family=socket.AF_INET, limit=4, keepalive_timeout=60, ttl_dns_cache=300
-                    )
+                    connector = await _create_tts_connector()
                     self._loop_connectors[loop] = connector
             else:
-                connector = _ReusableTCPConnector(
-                    family=socket.AF_INET, limit=4, keepalive_timeout=30, ttl_dns_cache=300
-                )
+                connector = await _create_tts_connector()
+
+            async def _reset_connector():
+                nonlocal connector
+                old = connector
+                connector = await _create_tts_connector()
+                if is_persistent_loop:
+                    self._loop_connectors[loop] = connector
+                if old is not None:
+                    try:
+                        await old.force_close()
+                    except Exception:
+                        pass
 
             queue: asyncio.Queue = asyncio.Queue(maxsize=4)
             self._register_queue(my_session_id, loop, queue)
@@ -815,10 +880,36 @@ class AudioEngine:
             inflight_synth: dict[tuple[str, str, str, str], asyncio.Future] = {}
             inflight_trans: dict[str, asyncio.Future] = {}
 
-            async def _translate_chunk(src: str) -> str:
+            trans_session: aiohttp.ClientSession | None = None
+            if translate:
+                if is_persistent_loop:
+                    trans_session = self._trans_sessions.get(loop)
+                    if trans_session is None or trans_session.closed:
+                        trans_conn = aiohttp.TCPConnector(
+                            family=socket.AF_INET, limit=4, keepalive_timeout=12, ttl_dns_cache=300
+                        )
+                        trans_session = aiohttp.ClientSession(
+                            connector=trans_conn,
+                            timeout=aiohttp.ClientTimeout(total=3.0),
+                        )
+                        self._trans_sessions[loop] = trans_session
+                else:
+                    trans_conn = aiohttp.TCPConnector(
+                        family=socket.AF_INET, limit=4, keepalive_timeout=12, ttl_dns_cache=300
+                    )
+                    trans_session = aiohttp.ClientSession(
+                        connector=trans_conn,
+                        timeout=aiohttp.ClientTimeout(total=3.0),
+                    )
+
+            async def _translate_chunk(src: str, idx: int) -> str:
+                # 0 мс пропуск, если в тексте нет кириллицы
+                if not _CYRILLIC_RE.search(src):
+                    return src
+
                 with _CACHE_LOCK:
                     cached_tr = _TRANSLATE_CACHE.get(src)
-                if cached_tr is not None:
+                if cached_tr is not None and not _CYRILLIC_RE.search(cached_tr):
                     return cached_tr
 
                 tr_fut = inflight_trans.get(src)
@@ -832,33 +923,85 @@ class AudioEngine:
 
                 tr_fut = loop.create_future()
                 inflight_trans[src] = tr_fut
-
-                def _do_translate(txt: str) -> str:
-                    try:
-                        res = GoogleTranslator(source="auto", target="en").translate(txt)
-                        if res and res.strip():
-                            return res.strip()
-                    except Exception:
-                        pass
-                    try:
-                        res = MyMemoryTranslator(source="ru-RU", target="en-US").translate(txt)
-                        if res and res.strip():
-                            return res.strip()
-                    except Exception:
-                        pass
-                    return txt
+                tr_t0 = time.perf_counter()
 
                 try:
-                    translated = await asyncio.wait_for(
-                        loop.run_in_executor(None, _do_translate, src),
-                        timeout=5.0,
-                    )
-                    res_text = translated.strip() if (translated and translated.strip()) else src
-                    if res_text != src:
+                    candidate = ""
+                    method = "gtx"
+                    params = {"client": "gtx", "sl": "ru", "tl": "en", "dt": "t", "q": src}
+
+                    for tr_attempt in range(2):
+                        if self.session_id != my_session_id:
+                            raise asyncio.CancelledError()
+                        try:
+                            async with trans_session.get(
+                                "https://translate.googleapis.com/translate_a/single",
+                                params=params,
+                            ) as resp:
+                                if resp.status == 200:
+                                    data = await resp.json(content_type=None)
+                                    if data and data[0]:
+                                        joined = "".join(
+                                            seg[0] for seg in data[0] if seg and seg[0]
+                                        ).strip()
+                                        if joined and not _CYRILLIC_RE.search(joined):
+                                            candidate = joined
+                                            break
+                                        if joined:
+                                            _log(
+                                                f"[Translate] Чанк {idx+1}/{len(chunks)} вернул кириллицу "
+                                                f"(попытка {tr_attempt+1}/2): «{joined[:45]}»"
+                                            )
+                                else:
+                                    _log(
+                                        f"[Translate] gtx HTTP {resp.status} для чанка {idx+1} "
+                                        f"(попытка {tr_attempt+1}/2)"
+                                    )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as err:
+                            _log(
+                                f"[Translate] gtx ошибка чанка {idx+1} (попытка {tr_attempt+1}/2): "
+                                f"{type(err).__name__}: {err}"
+                            )
+                        if tr_attempt == 0:
+                            await asyncio.sleep(0.25)
+
+                    # Единственный резервный фолбэк при сбое gtx (например, HTTP 429)
+                    if not candidate and self.session_id == my_session_id:
+                        method = "GoogleTranslator"
+                        def _fallback_gt(txt: str) -> str:
+                            try:
+                                res = GoogleTranslator(source="ru", target="en").translate(txt)
+                                return res.strip() if res and res.strip() else ""
+                            except Exception:
+                                return ""
+
+                        fb = await asyncio.wait_for(
+                            loop.run_in_executor(None, _fallback_gt, src),
+                            timeout=3.0,
+                        )
+                        if fb and not _CYRILLIC_RE.search(fb):
+                            candidate = fb
+
+                    tr_ms = (time.perf_counter() - tr_t0) * 1000.0
+                    if candidate and not _CYRILLIC_RE.search(candidate):
                         with _CACHE_LOCK:
                             if len(_TRANSLATE_CACHE) >= _TRANSLATE_CACHE_MAX_SIZE:
                                 _TRANSLATE_CACHE.pop(next(iter(_TRANSLATE_CACHE)))
-                            _TRANSLATE_CACHE[src] = res_text
+                            _TRANSLATE_CACHE[src] = candidate
+                        _log(
+                            f"[Translate] Чанк {idx+1}/{len(chunks)} ({method}) за {tr_ms:.0f} мс: "
+                            f"«{src[:35]}» → «{candidate[:60]}»"
+                        )
+                        res_text = candidate
+                    else:
+                        _log(
+                            f"[Translate] Сбой перевода без кириллицы для чанка {idx+1} за {tr_ms:.0f} мс "
+                            f"(в кэш не сохранено)"
+                        )
+                        res_text = src
+
                     if not tr_fut.done():
                         tr_fut.set_result(res_text)
                     return res_text
@@ -867,23 +1010,61 @@ class AudioEngine:
                         tr_fut.cancel()
                     raise
                 except Exception as err:
-                    _log(f"[Engine] Translate error: {err}")
+                    _log(f"[Translate] Ошибка чанка {idx+1}: {type(err).__name__}: {err}")
                     if not tr_fut.done():
                         tr_fut.set_result(src)
                     return src
                 finally:
                     inflight_trans.pop(src, None)
 
+            bg_pretranslate_started = False
+
+            def _start_bg_pretranslate():
+                nonlocal bg_pretranslate_started
+                if not translate or bg_pretranslate_started or len(chunks) <= 1:
+                    return
+                bg_pretranslate_started = True
+                tr_sem = asyncio.Semaphore(3)
+
+                async def _bg_job():
+                    async def _pre_one(j: int, raw: str):
+                        if self.session_id != my_session_id or not _CYRILLIC_RE.search(raw):
+                            return
+                        async with tr_sem:
+                            if self.session_id != my_session_id:
+                                return
+                            try:
+                                await _translate_chunk(raw, j)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                pass
+
+                    sub_tasks = [
+                        asyncio.create_task(_pre_one(j, chunks[j]))
+                        for j in range(1, len(chunks))
+                    ]
+                    for st in sub_tasks:
+                        self._register_task(my_session_id, loop, st)
+                    await asyncio.gather(*sub_tasks, return_exceptions=True)
+
+                bg_task = asyncio.create_task(_bg_job())
+                self._register_task(my_session_id, loop, bg_task)
+
             async def _prepare_chunk(idx: int, raw_chunk: str):
                 nonlocal last_net_ts
                 if self.session_id != my_session_id:
                     return None
 
-                synth_text = await _translate_chunk(raw_chunk) if translate else raw_chunk
+                synth_text = await _translate_chunk(raw_chunk, idx) if translate else raw_chunk
                 if not synth_text or not _has_speakable_chars(synth_text):
                     return None
                 if self.session_id != my_session_id:
                     return None
+
+                # Сразу после перевода 1-го чанка запускаем фоновый предперевод chunks[1:]
+                if idx == 0 and translate:
+                    _start_bg_pretranslate()
 
                 cache_key = (synth_text, target_voice, rate_str, pitch_str)
                 with _CACHE_LOCK:
@@ -933,45 +1114,153 @@ class AudioEngine:
                                     last_net_ts = time.monotonic()
 
                             p_start = time.time()
-                            communicate = edge_tts.Communicate(
-                                synth_text,
-                                target_voice,
-                                rate=rate_str,
-                                pitch=pitch_str,
-                                connector=connector,
-                                connect_timeout=5,
-                                receive_timeout=12,
-                            )
-                            try:
-                                async def _collect_stream() -> bytes:
-                                    buf = bytearray()
-                                    stream_it = communicate.stream().__aiter__()
-                                    deadline_first = time.monotonic() + first_byte_timeout
-                                    deadline_total = time.monotonic() + stream_total_timeout
-                                    try:
-                                        while True:
-                                            if self.session_id != my_session_id:
-                                                raise asyncio.CancelledError()
-                                            now = time.monotonic()
-                                            rem = (deadline_total - now) if buf else (deadline_first - now)
-                                            if rem <= 0:
-                                                raise TimeoutError()
-                                            try:
-                                                msg = await asyncio.wait_for(
-                                                    stream_it.__anext__(), timeout=rem
-                                                )
-                                            except StopAsyncIteration:
-                                                break
-                                            if msg.get("type") == "audio" and msg["data"]:
-                                                buf.extend(msg["data"])
-                                    finally:
+
+                            async def _single_stream(
+                                used_conn: aiohttp.BaseConnector,
+                                first_ev: asyncio.Event | None = None,
+                            ) -> bytes:
+                                communicate = edge_tts.Communicate(
+                                    synth_text,
+                                    target_voice,
+                                    rate=rate_str,
+                                    pitch=pitch_str,
+                                    connector=used_conn,
+                                    connect_timeout=5,
+                                    receive_timeout=12,
+                                )
+                                buf = bytearray()
+                                stream_it = communicate.stream().__aiter__()
+                                deadline_first = time.monotonic() + first_byte_timeout
+                                deadline_total = time.monotonic() + stream_total_timeout
+                                try:
+                                    while True:
+                                        if self.session_id != my_session_id:
+                                            raise asyncio.CancelledError()
+                                        now_m = time.monotonic()
+                                        rem = (deadline_total - now_m) if buf else (deadline_first - now_m)
+                                        if rem <= 0:
+                                            raise TimeoutError()
                                         try:
-                                            await stream_it.aclose()
+                                            msg = await asyncio.wait_for(
+                                                stream_it.__anext__(), timeout=rem
+                                            )
+                                        except StopAsyncIteration:
+                                            break
+                                        if msg.get("type") == "audio" and msg["data"]:
+                                            if not buf and first_ev is not None:
+                                                first_ev.set()
+                                            buf.extend(msg["data"])
+                                finally:
+                                    try:
+                                        await stream_it.aclose()
+                                    except Exception:
+                                        pass
+                                return bytes(buf)
+
+                            async def _hedged_first_chunk() -> bytes:
+                                p_first_ev = asyncio.Event()
+                                p_task = asyncio.create_task(_single_stream(connector, p_first_ev))
+                                p_ev_task = asyncio.create_task(p_first_ev.wait())
+                                h_task = None
+                                h_ev_task = None
+                                hedge_conn = None
+                                hedge_won = False
+
+                                try:
+                                    # Ждём до 2.5с первых аудио-байтов от основного запроса
+                                    done, _ = await asyncio.wait(
+                                        {p_ev_task, p_task},
+                                        timeout=2.5,
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+
+                                    if p_ev_task in done or (
+                                        p_task in done and not p_task.cancelled() and p_task.exception() is None
+                                    ):
+                                        return await p_task
+
+                                    if p_task in done:
+                                        # Основной запрос упал раньше 2.5с — пробуем свежий коннектор немедленно
+                                        exc = p_task.exception()
+                                        raise exc if exc else TimeoutError()
+
+                                    # Через 2.5с нет первого аудио-байта -> параллельный Hedged Request на свежем коннекторе
+                                    _log(
+                                        f"[Hedge] Чанк 1/{len(chunks)}: через 2.5с нет аудио — "
+                                        f"запуск страховки на свежем коннекторе (force_close=True)"
+                                    )
+                                    hedge_conn = aiohttp.TCPConnector(
+                                        family=socket.AF_INET, force_close=True
+                                    )
+                                    h_first_ev = asyncio.Event()
+                                    h_task = asyncio.create_task(_single_stream(hedge_conn, h_first_ev))
+                                    h_ev_task = asyncio.create_task(h_first_ev.wait())
+
+                                    watch: set[asyncio.Task] = {p_ev_task, h_ev_task, p_task, h_task}
+                                    while watch:
+                                        done, _ = await asyncio.wait(
+                                            watch, return_when=asyncio.FIRST_COMPLETED
+                                        )
+                                        # Проверяем, кто первым получил аудио-байт или завершился успешно
+                                        p_ok = p_ev_task in done or (
+                                            p_task in done and not p_task.cancelled() and p_task.exception() is None
+                                        )
+                                        h_ok = h_ev_task in done or (
+                                            h_task in done and not h_task.cancelled() and h_task.exception() is None
+                                        )
+
+                                        if p_ok:
+                                            _log(f"[Hedge] Победил основной запрос за {time.time() - p_start:.2f}с")
+                                            for t_lose in (h_task, h_ev_task):
+                                                if t_lose is not None and not t_lose.done():
+                                                    t_lose.cancel()
+                                            return await p_task
+
+                                        if h_ok:
+                                            hedge_won = True
+                                            _log(f"[Hedge] Победила страховка за {time.time() - p_start:.2f}с")
+                                            for t_lose in (p_task, p_ev_task):
+                                                if not t_lose.done():
+                                                    t_lose.cancel()
+                                            return await h_task
+
+                                        # Если один из запросов завершился с ошибкой — ждём оставшийся
+                                        for t_done in done:
+                                            watch.discard(t_done)
+                                            if t_done is p_task:
+                                                watch.discard(p_ev_task)
+                                            elif t_done is h_task:
+                                                watch.discard(h_ev_task)
+
+                                        if p_task not in watch and h_task not in watch:
+                                            err_h = h_task.exception() if not h_task.cancelled() else None
+                                            err_p = p_task.exception() if not p_task.cancelled() else None
+                                            raise (err_h or err_p or TimeoutError())
+
+                                    raise TimeoutError()
+                                finally:
+                                    for t_rem in (p_ev_task, h_ev_task, p_task, h_task):
+                                        if t_rem is not None and not t_rem.done():
+                                            t_rem.cancel()
+                                    pending_cleanup = [
+                                        t for t in (p_ev_task, h_ev_task, p_task, h_task) if t is not None
+                                    ]
+                                    if pending_cleanup:
+                                        await asyncio.gather(*pending_cleanup, return_exceptions=True)
+                                    if hedge_conn is not None and not hedge_conn.closed:
+                                        try:
+                                            await hedge_conn.close()
                                         except Exception:
                                             pass
-                                    return bytes(buf)
+                                    if hedge_won:
+                                        await _reset_connector()
 
-                                raw_bytes = await _collect_stream()
+                            try:
+                                if idx == 0:
+                                    raw_bytes = await _hedged_first_chunk()
+                                else:
+                                    raw_bytes = await _single_stream(connector)
+
                                 if not raw_bytes:
                                     raise ValueError("NoAudioReceived: empty MP3 stream")
 
@@ -1004,6 +1293,8 @@ class AudioEngine:
                             except Exception as err:
                                 err_desc = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
                                 elapsed_try = time.time() - p_start
+                                # Немедленно сбрасываем/пересоздаём коннектор при любом сбое или таймауте
+                                await _reset_connector()
                                 if attempt < len(retry_delays):
                                     delay = retry_delays[attempt]
                                     _log(
@@ -1034,6 +1325,27 @@ class AudioEngine:
                 next_idx = 0
                 prefetch_window = 2
                 try:
+                    # 0. Если translate=True и 1-й чанк > 140 симв., заранее переводим и делим длинный перевод
+                    if (
+                        self.session_id == my_session_id
+                        and translate
+                        and len(chunks) > 0
+                        and len(chunks[0]) > 140
+                    ):
+                        en_first = await _translate_chunk(chunks[0], 0)
+                        if self.session_id != my_session_id:
+                            return
+                        if en_first and not _CYRILLIC_RE.search(en_first) and len(en_first) > 105:
+                            en_parts = _split_translated_for_fast_start(
+                                en_first, first_limit=100, next_limit=145
+                            )
+                            if len(en_parts) > 1:
+                                chunks[0:1] = en_parts
+                                _log(
+                                    f"[Translate] Длинный перевод ({len(en_first)} симв.) разбит для быстрого старта: "
+                                    f"1-й чанк {len(en_parts[0])} симв., всего {len(chunks)} ч."
+                                )
+
                     # 1. Гарантированный старт с 1-го чанка (запрет тихого пропуска начала фразы)
                     if self.session_id == my_session_id and len(chunks) > 0:
                         first_task = asyncio.create_task(_prepare_chunk(0, chunks[0]))
@@ -1186,6 +1498,11 @@ class AudioEngine:
                         await connector.force_close()
                     except Exception:
                         pass
+                    if trans_session is not None and not trans_session.closed:
+                        try:
+                            await trans_session.close()
+                        except Exception:
+                            pass
 
                 with self._state_lock:
                     is_current = my_session_id == self._session_id
@@ -1205,3 +1522,187 @@ class AudioEngine:
                 _log(
                     f"[Engine] {status_tag} #{my_session_id}: «{label}» ({time.time() - t_start:.2f} сек)"
                 )
+
+    async def warmup_phrases(
+        self,
+        phrases: list[str],
+        voice: str = "en-US-AndrewMultilingualNeural",
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
+        initial_delay: float = 3.0,
+    ):
+        """Безопасный последовательный фоновый прогрев коротких фраз саундборда в RAM-кэш."""
+        if self._shutdown or not phrases:
+            return
+
+        loop = asyncio.get_running_loop()
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            with self._state_lock:
+                self._warmup_tasks.append((loop, current_task))
+
+        try:
+            if initial_delay and initial_delay > 0:
+                await asyncio.sleep(initial_delay)
+            if self._shutdown:
+                return
+
+            target_voice = voice if voice else "en-US-AndrewMultilingualNeural"
+
+            try:
+                if isinstance(rate, str) and "%" in rate:
+                    r_val = int(re.sub(r"[^\d\-+]", "", rate) or 0)
+                else:
+                    r_val = int(float(rate))
+            except Exception:
+                r_val = 0
+
+            try:
+                if isinstance(pitch, str) and "hz" in pitch.lower():
+                    p_val = int(re.sub(r"[^\d\-+]", "", pitch) or 0)
+                else:
+                    p_val = int(float(pitch))
+            except Exception:
+                p_val = 0
+
+            rate_str = f"{'+' if r_val >= 0 else ''}{r_val}%"
+            pitch_str = f"{'+' if p_val >= 0 else ''}{p_val}Hz"
+
+            chunks_to_warm: list[str] = []
+            seen_chunks: set[str] = set()
+            eligible_phrases = 0
+            for raw in phrases:
+                if eligible_phrases >= 12:
+                    break
+                if not raw:
+                    continue
+                raw_s = str(raw).strip()
+                if not raw_s or len(raw_s) >= 160:
+                    continue
+                norm = _normalize(raw_s)
+                if not norm or len(norm) >= 160 or not _has_speakable_chars(norm):
+                    continue
+                eligible_phrases += 1
+                for ch in _split_text(norm):
+                    if ch and _has_speakable_chars(ch) and ch not in seen_chunks:
+                        seen_chunks.add(ch)
+                        chunks_to_warm.append(ch)
+
+            if not chunks_to_warm:
+                return
+
+            _log(
+                f"[Warmup] Старт фонового прогрева: {eligible_phrases} фраз "
+                f"({len(chunks_to_warm)} чанков, {target_voice}, rate={rate_str}, pitch={pitch_str})"
+            )
+
+            async with self._warmup_lock:
+                made_net_request = False
+                for idx, synth_text in enumerate(chunks_to_warm):
+                    while not self._shutdown:
+                        cache_key = (synth_text, target_voice, rate_str, pitch_str)
+                        with _CACHE_LOCK:
+                            already_cached = cache_key in _AUDIO_RAM_CACHE
+                        if already_cached:
+                            break
+
+                        if made_net_request:
+                            await asyncio.sleep(1.2)
+                            if self._shutdown:
+                                return
+
+                        # Не конкурируем с живой речью пользователя и не захватываем _synth_lock
+                        while self._is_speaking and not self._shutdown:
+                            await asyncio.sleep(0.25)
+                        if self._shutdown:
+                            return
+
+                        with _CACHE_LOCK:
+                            already_cached = cache_key in _AUDIO_RAM_CACHE
+                        if already_cached:
+                            break
+
+                        made_net_request = True
+                        t_warm = time.time()
+                        label_short = synth_text[:45]
+                        interrupted_by_speech = False
+                        warmup_conn = aiohttp.TCPConnector(family=socket.AF_INET, limit=1, force_close=True)
+                        try:
+                            communicate = edge_tts.Communicate(
+                                synth_text,
+                                target_voice,
+                                rate=rate_str,
+                                pitch=pitch_str,
+                                connector=warmup_conn,
+                                connect_timeout=5,
+                                receive_timeout=12,
+                            )
+                            buf = bytearray()
+                            stream_it = communicate.stream().__aiter__()
+                            deadline_first = time.monotonic() + 10.0
+                            deadline_total = time.monotonic() + 18.0
+                            try:
+                                while not self._shutdown:
+                                    if self._is_speaking:
+                                        # Пользователь начал говорить во время фонового стрима — тихо уступаем
+                                        interrupted_by_speech = True
+                                        buf.clear()
+                                        break
+                                    now_m = time.monotonic()
+                                    rem = (deadline_total - now_m) if buf else (deadline_first - now_m)
+                                    if rem <= 0:
+                                        raise TimeoutError("Warmup stream timeout")
+                                    try:
+                                        msg = await asyncio.wait_for(stream_it.__anext__(), timeout=rem)
+                                    except StopAsyncIteration:
+                                        break
+                                    if msg.get("type") == "audio" and msg["data"]:
+                                        buf.extend(msg["data"])
+                            finally:
+                                try:
+                                    await stream_it.aclose()
+                                except Exception:
+                                    pass
+
+                            if self._shutdown:
+                                return
+                            if interrupted_by_speech or self._is_speaking:
+                                continue
+                            if not buf:
+                                break
+
+                            data, samplerate = await loop.run_in_executor(
+                                None, _decode_and_process_audio, bytes(buf)
+                            )
+                            if len(data) == 0:
+                                break
+
+                            with _CACHE_LOCK:
+                                if len(_AUDIO_RAM_CACHE) >= _CACHE_MAX_SIZE:
+                                    _AUDIO_RAM_CACHE.pop(next(iter(_AUDIO_RAM_CACHE)))
+                                _AUDIO_RAM_CACHE[cache_key] = (data.copy(), samplerate)
+
+                            _log(
+                                f"[Warmup] Чанк {idx+1}/{len(chunks_to_warm)} прогрет в RAM-кэш за "
+                                f"{time.time() - t_warm:.2f}с ({len(synth_text)} симв.): «{label_short}»"
+                            )
+                            break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as err:
+                            _log(f"[Warmup] Тихий пропуск чанка «{label_short}»: {type(err).__name__}: {err}")
+                            break
+                        finally:
+                            if not warmup_conn.closed:
+                                try:
+                                    await warmup_conn.close()
+                                except Exception:
+                                    pass
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if current_task is not None:
+                with self._state_lock:
+                    self._warmup_tasks = [
+                        (lp, tk) for (lp, tk) in self._warmup_tasks if tk is not current_task
+                    ]
