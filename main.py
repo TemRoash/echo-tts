@@ -8,6 +8,7 @@ main.py — точка входа приложения «Эхо» TTS:
 import asyncio
 import json
 import os
+from pathlib import Path
 import shutil
 import sys
 import threading
@@ -42,7 +43,7 @@ if getattr(sys, "frozen", False):
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-INDEX_URL = f"file://{os.path.join(BASE_DIR, 'web', 'index.html')}"
+INDEX_URL = Path(os.path.join(BASE_DIR, "web", "index.html")).resolve().as_uri()
 
 # Кроссплатформенное хранилище пользовательских фраз (сохраняется между запусками)
 APP_DATA_DIR = get_app_data_dir()

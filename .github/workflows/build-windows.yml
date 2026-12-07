@@ -29,10 +29,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Build Echo Windows bundle (PyInstaller onedir)
+      - name: Build Echo Windows standalone EXE (PyInstaller onefile)
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --windowed --onedir --name Echo `
+          pyinstaller --noconfirm --windowed --onefile --name Echo `
             --add-data "web;web" `
             --collect-all certifi `
             --collect-all webview `
@@ -43,8 +43,8 @@ jobs:
             --collect-all pythonnet `
             --collect-all clr_loader `
             main.py
-          if (-not (Test-Path "dist\Echo\Echo.exe")) {
-            throw "Echo.exe was not generated in dist\Echo\"
+          if (-not (Test-Path "dist\Echo.exe")) {
+            throw "Echo.exe was not generated in dist\"
           }
 
       - name: Package Windows release ZIP
@@ -52,7 +52,7 @@ jobs:
         run: |
           $zipName = "Echo-${{ github.ref_name }}-Windows-x64.zip"
           if (Test-Path $zipName) { Remove-Item $zipName -Force }
-          Compress-Archive -Path "dist\Echo" -DestinationPath $zipName
+          Compress-Archive -Path "dist\Echo.exe" -DestinationPath $zipName
           "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Upload Windows build artifact
