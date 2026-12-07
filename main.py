@@ -14,7 +14,7 @@ import threading
 import traceback
 import webview
 
-from engine import AudioEngine
+from engine import AudioEngine, get_app_data_dir
 
 # Определение рабочей директории (поддержка запуска из исходников и из PyInstaller bundle)
 if getattr(sys, "frozen", False):
@@ -28,8 +28,8 @@ else:
 
 INDEX_URL = f"file://{os.path.join(BASE_DIR, 'web', 'index.html')}"
 
-# Хранилище пользовательских фраз в Application Support для сохранения между запусками
-APP_DATA_DIR = os.path.expanduser("~/Library/Application Support/Echo")
+# Кроссплатформенное хранилище пользовательских фраз (сохраняется между запусками)
+APP_DATA_DIR = get_app_data_dir()
 os.makedirs(APP_DATA_DIR, exist_ok=True)
 PHRASES_FILE = os.path.join(APP_DATA_DIR, "phrases.json")
 
@@ -175,31 +175,37 @@ class Api:
         self._on_done()
         return True
 
-    # ── Плавное нативное перемещение окна на macOS ─────────────────────────
+    # ── Плавное перемещение окна (macOS Cocoa / Windows WinForms) ──────────
 
     def move_by(self, dx: int, dy: int):
-        """Плавное перемещение окна на главном потоке Cocoa через AppHelper."""
+        """Плавное перемещение окна с учётом платформы (AppKit на macOS, win.move на Windows)."""
         win = self.window or self._window
         if not win:
             return True
 
-        def _do_move():
+        if sys.platform == "darwin":
+            def _do_move():
+                try:
+                    native_win = getattr(win, "native", None)
+                    if native_win:
+                        import AppKit
+                        origin = native_win.frame().origin
+                        native_win.setFrameOrigin_(AppKit.NSPoint(origin.x + dx, origin.y - dy))
+                    else:
+                        win.move(int(win.x + dx), int(win.y + dy))
+                except Exception:
+                    pass
+
             try:
-                native_win = getattr(win, "native", None)
-                if native_win:
-                    import AppKit
-                    origin = native_win.frame().origin
-                    native_win.setFrameOrigin_(AppKit.NSPoint(origin.x + dx, origin.y - dy))
-                else:
-                    win.move(int(win.x + dx), int(win.y + dy))
+                from PyObjCTools import AppHelper
+                AppHelper.callAfter(_do_move)
+            except Exception:
+                _do_move()
+        else:
+            try:
+                win.move(int(win.x + dx), int(win.y + dy))
             except Exception:
                 pass
-
-        try:
-            from PyObjCTools import AppHelper
-            AppHelper.callAfter(_do_move)
-        except Exception:
-            _do_move()
 
         return True
 
@@ -245,6 +251,7 @@ class Api:
             "blackhole_ready": self.engine.blackhole_idx is not None,
             "blackhole_index": self.engine.blackhole_idx,
             "default_output":  getattr(self.engine, "default_out", "default"),
+            "platform":        sys.platform,
         }
 
     # ── Soundboard / Phrases ────────────────────────────────────────────────
@@ -307,6 +314,7 @@ class Api:
 
 def main():
     api = Api()
+    is_windows = sys.platform == "win32"
 
     window = webview.create_window(
         title            = "Эхо",
@@ -318,8 +326,8 @@ def main():
         frameless        = True,
         easy_drag        = False,
         on_top           = False,
-        transparent      = True,
-        background_color = "#000000",
+        transparent      = not is_windows,
+        background_color = "#18191B" if is_windows else "#000000",
     )
 
     api.window = window

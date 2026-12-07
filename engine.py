@@ -5,7 +5,7 @@ engine.py — Аудио-ядро приложения «Эхо» (Production St
 - Переиспользование IPv4 TCP/TLS-коннектора aiohttp (ReusableTCPConnector) и дедупликация одинаковых чанков
 - Callback-вывод sounddevice.OutputStream: плавный 20 мс fade-out при Stop/Barge-in (без abort), 200 мс тишины в конце,
   авто-закрытие после 9 с простоя и проверка переключения устройства вывода (sd.default.device[1])
-- Запись подробных таймингов и ошибок в ~/Library/Application Support/Echo/echo.log
+- Запись подробных таймингов и ошибок в echo.log (в папке данных приложения)
 """
 
 import asyncio
@@ -15,6 +15,7 @@ import io
 import os
 import re
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -30,10 +31,22 @@ from deep_translator import GoogleTranslator
 _CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
 
 # ---------------------------------------------------------------------------
-# Логирование в файл ~/Library/Application Support/Echo/echo.log
+# Кроссплатформенный каталог данных и логирования (echo.log, phrases.json)
 # ---------------------------------------------------------------------------
 
-_LOG_DIR = os.path.expanduser("~/Library/Application Support/Echo")
+def get_app_data_dir() -> str:
+    """Возвращает рабочую папку данных приложения Echo для текущей ОС."""
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/Echo")
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return os.path.join(appdata, "Echo")
+        return os.path.expanduser("~/.echo")
+    return os.path.expanduser("~/.local/share/Echo")
+
+
+_LOG_DIR = get_app_data_dir()
 _LOG_PATH = os.path.join(_LOG_DIR, "echo.log")
 _LOG_LOCK = threading.Lock()
 _LOG_FILE = None
@@ -576,10 +589,11 @@ class AudioEngine:
         self.blackhole_idx: int | None = self.bh_device
         self.default_out: str = "default"
 
+        cable_label = "VB-Cable" if sys.platform == "win32" else "BlackHole 2ch"
         if self.bh_device is not None:
-            _log(f"[Engine] BlackHole 2ch → #{self.bh_device}, HP → #{self.hp_device}")
+            _log(f"[Engine] {cable_label} → #{self.bh_device}, HP → #{self.hp_device}")
         else:
-            _log(f"[Engine] BlackHole 2ch не обнаружен (вывод только в наушники HP → #{self.hp_device})")
+            _log(f"[Engine] {cable_label} не обнаружен (вывод только в наушники HP → #{self.hp_device})")
 
         # UI Коллбэки
         self.on_speaking_start: Callable | None = None
@@ -618,13 +632,56 @@ class AudioEngine:
             self._persistent_loops.add(loop)
 
     def _find_devices(self):
-        devices = sd.query_devices()
-        hp_idx = sd.default.device[1]
-        bh_idx = None
+        try:
+            devices = sd.query_devices()
+        except Exception as e:
+            _log(f"[Engine] Ошибка опроса аудиоустройств: {e}")
+            return None, None
+
+        hp_idx = None
+        try:
+            def_dev = sd.default.device
+            raw_out = def_dev[1] if def_dev is not None and len(def_dev) > 1 else None
+            if raw_out is not None:
+                cand = int(raw_out)
+                if 0 <= cand < len(devices) and devices[cand].get("max_output_channels", 0) > 0:
+                    hp_idx = cand
+        except Exception:
+            hp_idx = None
+
+        def _is_virtual_cable(name: str) -> bool:
+            if sys.platform == "win32":
+                low = name.lower()
+                return "cable input" in low or "vb-audio virtual cable" in low
+            return "BlackHole 2ch" in name
+
+        bh_candidates = []
         for idx, dev in enumerate(devices):
-            if "BlackHole 2ch" in dev["name"] and dev["max_output_channels"] > 0:
-                bh_idx = idx
-                break
+            if dev.get("max_output_channels", 0) > 0 and _is_virtual_cable(str(dev.get("name", ""))):
+                bh_candidates.append((idx, dev))
+
+        bh_idx = None
+        if bh_candidates:
+            if sys.platform == "win32" and hp_idx is not None:
+                hp_hostapi = devices[hp_idx].get("hostapi")
+                for idx, dev in bh_candidates:
+                    if dev.get("hostapi") == hp_hostapi:
+                        bh_idx = idx
+                        break
+            if bh_idx is None:
+                bh_idx = bh_candidates[0][0]
+
+        # Безопасный фолбэк, если sd.default.device[1] на Windows вернул None или < 0
+        if hp_idx is None:
+            for idx, dev in enumerate(devices):
+                if (
+                    dev.get("max_output_channels", 0) > 0
+                    and idx != bh_idx
+                    and not _is_virtual_cable(str(dev.get("name", "")))
+                ):
+                    hp_idx = idx
+                    break
+
         return hp_idx, bh_idx
 
     def _idle_watchdog(self):
@@ -645,9 +702,11 @@ class AudioEngine:
     def _ensure_channels(self, samplerate: int):
         """Открывает или обновляет постоянные каналы HP и BlackHole (учитывая смену устройства вывода)."""
         try:
-            current_hp = sd.default.device[1]
-            if current_hp is None or current_hp < 0:
+            raw_cur = sd.default.device[1]
+            if raw_cur is None or int(raw_cur) < 0:
                 current_hp = self.hp_device
+            else:
+                current_hp = int(raw_cur)
         except Exception:
             current_hp = self.hp_device
 
