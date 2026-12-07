@@ -1,5 +1,6 @@
 # Core runtime dependencies (macOS & Windows)
 aiohttp>=3.9.0
+certifi>=2024.0.0
 deep-translator>=1.11.4
 edge-tts>=7.0.0
 numpy>=1.26.0

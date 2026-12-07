@@ -27,8 +27,11 @@
   </script>
 
   <style>
+    :root { color-scheme: dark; }
     * { box-sizing: border-box; -webkit-font-smoothing: antialiased; }
     html, body { margin: 0; padding: 0; height: 100%; background: transparent; }
+    select { color-scheme: dark; }
+    select option { background-color: #1e1f22; color: #f0f0f0; }
 
     /* Drag areas: only specific drag handles */
     .pywebview-drag-region {
@@ -260,7 +263,7 @@
       <!-- Vol BlackHole -->
       <div class="flex flex-col gap-0.5 min-w-[62px] no-drag" style="-webkit-app-region: no-drag; pointer-events: auto;">
         <div class="flex justify-between text-[9px] text-white/40 font-medium uppercase tracking-wider select-none">
-          <span>BlackHole</span>
+          <span id="vol-bh-label">BlackHole</span>
           <span id="vol-bh-val" class="text-coral font-mono">100%</span>
         </div>
         <input id="vol-bh-slider" type="range" min="0" max="100" value="100"
@@ -755,6 +758,14 @@
           console.log('[UI] Audio status:', status);
           if (status.platform === 'win32') {
             virtualCableName = 'VB-Cable';
+            const bhStatusEl = document.getElementById('bh-status');
+            if (bhStatusEl) {
+              bhStatusEl.title = 'Статус аудиокабеля VB-Cable';
+            }
+            const volBhLabel = document.getElementById('vol-bh-label');
+            if (volBhLabel) {
+              volBhLabel.textContent = 'VB-Cable';
+            }
           }
           updateBHIndicator(status.blackhole_ready);
         } catch (e) {
