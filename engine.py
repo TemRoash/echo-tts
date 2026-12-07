@@ -30,6 +30,13 @@ from deep_translator import GoogleTranslator
 
 _CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
 
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 # ---------------------------------------------------------------------------
 # Кроссплатформенный каталог данных и логирования (echo.log, phrases.json)
 # ---------------------------------------------------------------------------
@@ -53,7 +60,7 @@ _LOG_FILE = None
 
 try:
     os.makedirs(_LOG_DIR, exist_ok=True)
-    _LOG_FILE = open(_LOG_PATH, "w", encoding="utf-8", buffering=1)
+    _LOG_FILE = open(_LOG_PATH, "w", encoding="utf-8", errors="replace", buffering=1)
 except Exception:
     _LOG_FILE = None
 
@@ -63,7 +70,11 @@ def _log(msg: str):
     ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
     line = f"[{ts}] {msg}"
     with _LOG_LOCK:
-        print(line, flush=True)
+        if sys.stdout is not None:
+            try:
+                print(line, flush=True)
+            except Exception:
+                pass
         if _LOG_FILE is not None:
             try:
                 _LOG_FILE.write(line + "\n")

@@ -14,6 +14,13 @@ import threading
 import traceback
 import webview
 
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
 from engine import AudioEngine, get_app_data_dir
 
 # Определение рабочей директории (поддержка запуска из исходников и из PyInstaller bundle)
@@ -46,7 +53,7 @@ if not os.path.exists(PHRASES_FILE):
 def _load_phrases() -> list:
     try:
         if os.path.exists(PHRASES_FILE):
-            with open(PHRASES_FILE, encoding="utf-8") as f:
+            with open(PHRASES_FILE, encoding="utf-8", errors="replace") as f:
                 content = f.read().strip()
                 if not content:
                     return []
