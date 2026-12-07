@@ -34,10 +34,11 @@ jobs:
         run: |
           pyinstaller --noconfirm --windowed --onedir --name Echo `
             --add-data "web;web" `
-            --add-data "phrases.json;." `
             --collect-all webview `
-            --collect-all sounddevice `
-            --collect-all soundfile `
+            --collect-all _sounddevice_data `
+            --collect-all _soundfile_data `
+            --hidden-import sounddevice `
+            --hidden-import soundfile `
             --collect-all pythonnet `
             --collect-all clr_loader `
             main.py
