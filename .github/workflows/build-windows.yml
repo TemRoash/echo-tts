@@ -1,0 +1,67 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build Echo Windows bundle (PyInstaller onedir)
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --windowed --onedir --name Echo `
+            --add-data "web;web" `
+            --add-data "phrases.json;." `
+            --collect-all webview `
+            --collect-all sounddevice `
+            --collect-all soundfile `
+            --collect-all pythonnet `
+            --collect-all clr_loader `
+            main.py
+          if (-not (Test-Path "dist\Echo\Echo.exe")) {
+            throw "Echo.exe was not generated in dist\Echo\"
+          }
+
+      - name: Package Windows release ZIP
+        shell: pwsh
+        run: |
+          $zipName = "Echo-${{ github.ref_name }}-Windows-x64.zip"
+          if (Test-Path $zipName) { Remove-Item $zipName -Force }
+          Compress-Archive -Path "dist\Echo" -DestinationPath $zipName
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Echo-${{ github.ref_name }}-Windows-x64
+          path: ${{ env.ZIP_NAME }}
+          if-no-files-found: error
+
+      - name: Attach Windows archive to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_NAME }}

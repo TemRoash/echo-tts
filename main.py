@@ -14,7 +14,7 @@ import threading
 import traceback
 import webview
 
-from engine import AudioEngine
+from engine import AudioEngine, get_app_data_dir
 
 # Определение рабочей директории (поддержка запуска из исходников и из PyInstaller bundle)
 if getattr(sys, "frozen", False):
@@ -28,8 +28,8 @@ else:
 
 INDEX_URL = f"file://{os.path.join(BASE_DIR, 'web', 'index.html')}"
 
-# Хранилище пользовательских фраз в Application Support для сохранения между запусками
-APP_DATA_DIR = os.path.expanduser("~/Library/Application Support/Echo")
+# Кроссплатформенное хранилище пользовательских фраз (сохраняется между запусками)
+APP_DATA_DIR = get_app_data_dir()
 os.makedirs(APP_DATA_DIR, exist_ok=True)
 PHRASES_FILE = os.path.join(APP_DATA_DIR, "phrases.json")
 
@@ -175,31 +175,37 @@ class Api:
         self._on_done()
         return True
 
-    # ── Плавное нативное перемещение окна на macOS ─────────────────────────
+    # ── Плавное перемещение окна (macOS Cocoa / Windows WinForms) ──────────
 
     def move_by(self, dx: int, dy: int):
-        """Плавное перемещение окна на главном потоке Cocoa через AppHelper."""
+        """Плавное перемещение окна с учётом платформы (AppKit на macOS, win.move на Windows)."""
         win = self.window or self._window
         if not win:
             return True
 
-        def _do_move():
+        if sys.platform == "darwin":
+            def _do_move():
+                try:
+                    native_win = getattr(win, "native", None)
+                    if native_win:
+                        import AppKit
+                        origin = native_win.frame().origin
+                        native_win.setFrameOrigin_(AppKit.NSPoint(origin.x + dx, origin.y - dy))
+                    else:
+                        win.move(int(win.x + dx), int(win.y + dy))
+                except Exception:
+                    pass
+
             try:
-                native_win = getattr(win, "native", None)
-                if native_win:
-                    import AppKit
-                    origin = native_win.frame().origin
-                    native_win.setFrameOrigin_(AppKit.NSPoint(origin.x + dx, origin.y - dy))
-                else:
-                    win.move(int(win.x + dx), int(win.y + dy))
+                from PyObjCTools import AppHelper
+                AppHelper.callAfter(_do_move)
+            except Exception:
+                _do_move()
+        else:
+            try:
+                win.move(int(win.x + dx), int(win.y + dy))
             except Exception:
                 pass
-
-        try:
-            from PyObjCTools import AppHelper
-            AppHelper.callAfter(_do_move)
-        except Exception:
-            _do_move()
 
         return True
 
@@ -224,7 +230,7 @@ class Api:
         def _exit():
             import time
             time.sleep(0.04)
-            self.engine.stop()
+            self.engine.shutdown()
             time.sleep(0.08)
             win = self.window or self._window
             if win:
@@ -245,6 +251,7 @@ class Api:
             "blackhole_ready": self.engine.blackhole_idx is not None,
             "blackhole_index": self.engine.blackhole_idx,
             "default_output":  getattr(self.engine, "default_out", "default"),
+            "platform":        sys.platform,
         }
 
     # ── Soundboard / Phrases ────────────────────────────────────────────────
@@ -254,17 +261,42 @@ class Api:
         print(f"[Api] get_phrases -> {len(phrases)} фраз")
         return phrases
 
+    def warmup_saved_phrases(self, phrases_list: list[str] | None = None, initial_delay: float = 3.0):
+        """Запускает фоновый прогрев быстрых фраз саундборда в общем TTS event loop."""
+        if phrases_list is None:
+            loaded = _load_phrases()
+            texts = [
+                str(p.get("text", "")).strip()
+                for p in loaded
+                if isinstance(p, dict) and p.get("text")
+            ]
+        else:
+            texts = [str(t).strip() for t in phrases_list if t and str(t).strip()]
+
+        if not texts or self._tts_loop.is_closed():
+            return
+
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self.engine.warmup_phrases(texts, initial_delay=initial_delay),
+                self._tts_loop,
+            )
+        except Exception:
+            pass
+
     def add_phrase(self, text: str) -> list:
         if not text or not text.strip():
             return _load_phrases()
         phrases = _load_phrases()
         colors = ["sage", "lavender", "sand", "coral"]
+        clean_text = text.strip()
         phrases.append({
-            "text":  text.strip(),
+            "text":  clean_text,
             "color": colors[len(phrases) % len(colors)],
         })
         _save_phrases(phrases)
-        print(f"[Api] add_phrase: «{text.strip()}» (всего: {len(phrases)})")
+        self.warmup_saved_phrases([clean_text], initial_delay=0.1)
+        print(f"[Api] add_phrase: «{clean_text}» (всего: {len(phrases)})")
         return phrases
 
     def delete_phrase(self, index: int) -> list:
@@ -282,6 +314,7 @@ class Api:
 
 def main():
     api = Api()
+    is_windows = sys.platform == "win32"
 
     window = webview.create_window(
         title            = "Эхо",
@@ -293,12 +326,15 @@ def main():
         frameless        = True,
         easy_drag        = False,
         on_top           = False,
-        transparent      = True,
-        background_color = "#000000",
+        transparent      = not is_windows,
+        background_color = "#18191B" if is_windows else "#000000",
     )
 
     api.window = window
     api._window = window
+
+    # Фоновый прогрев коротких фраз саундборда в RAM-кэш (старт через 3 сек)
+    api.warmup_saved_phrases()
 
     # Чистовой запуск: debug=False отключает DevTools / Web Inspector
     webview.start(debug=False)

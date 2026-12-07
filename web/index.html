@@ -19,7 +19,7 @@
             coral:    '#E29578',
           },
           fontFamily: {
-            sans: ['-apple-system', 'BlinkMacSystemFont', '"Inter"', '"SF Pro Display"', 'sans-serif'],
+            sans: ['-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', '"Inter"', '"SF Pro Display"', 'sans-serif'],
           },
         }
       }
@@ -358,6 +358,14 @@
       if (
         e.target.closest('select, option, button, input, textarea, .no-drag, .chip-btn, #chips-container, #voice-select') ||
         ['SELECT', 'OPTION', 'BUTTON', 'INPUT', 'TEXTAREA'].includes(e.target.tagName)
+      ) {
+        return;
+      }
+      // На Windows/Linux .pywebview-drag-region уже обрабатывается нативно самим pywebview (customize.js)
+      if (
+        window.pywebview?.platform &&
+        window.pywebview.platform !== 'cocoa' &&
+        e.target.closest('.pywebview-drag-region')
       ) {
         return;
       }
@@ -716,15 +724,16 @@
       }
     });
 
-    // ── Индикатор статуса BlackHole ───────────────────────────
+    // ── Индикатор статуса виртуального аудиокабеля ──────────
+    let virtualCableName = 'BlackHole';
     function updateBHIndicator(isReady) {
       if (isReady) {
         bhDot.className = 'pulse-dot w-1.5 h-1.5 rounded-full bg-sage inline-block';
-        bhLabel.textContent = 'BlackHole Ready';
+        bhLabel.textContent = `${virtualCableName} Ready`;
         bhLabel.className = 'text-[10px] text-sage font-medium tracking-tight select-none';
       } else {
         bhDot.className = 'w-1.5 h-1.5 rounded-full bg-red-400 inline-block';
-        bhLabel.textContent = 'BlackHole Missing';
+        bhLabel.textContent = `${virtualCableName} Missing`;
         bhLabel.className = 'text-[10px] text-red-400 font-medium tracking-tight select-none';
       }
     }
@@ -744,6 +753,9 @@
         try {
           const status = await window.pywebview.api.get_status();
           console.log('[UI] Audio status:', status);
+          if (status.platform === 'win32') {
+            virtualCableName = 'VB-Cable';
+          }
           updateBHIndicator(status.blackhole_ready);
         } catch (e) {
           console.error('[UI] get_status error:', e);
