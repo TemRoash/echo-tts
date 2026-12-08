@@ -33,6 +33,7 @@ jobs:
         shell: pwsh
         run: |
           pyinstaller --noconfirm --windowed --onefile --name Echo `
+            --icon=assets/icon.ico `
             --add-data "web;web" `
             --collect-all certifi `
             --collect-all webview `
