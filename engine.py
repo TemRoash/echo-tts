@@ -11,7 +11,9 @@ engine.py — Аудио-ядро приложения «Эхо» (Production St
 import asyncio
 from collections import deque
 from datetime import datetime
+import html
 import io
+import json
 import os
 import re
 import socket
@@ -21,6 +23,9 @@ import tempfile
 import threading
 import time
 from typing import Callable
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import aiohttp
 try:
@@ -62,6 +67,83 @@ def _create_ssl_context() -> ssl.SSLContext:
         except Exception:
             pass
     return ssl.create_default_context()
+
+
+_TRANS_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+}
+
+
+def _http_get_json(url: str, timeout: float = 3.5, ssl_ctx: ssl.SSLContext | None = None):
+    req = urllib.request.Request(url, headers=_TRANS_HEADERS, method="GET")
+    ctx = ssl_ctx if ssl_ctx is not None else _create_ssl_context()
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        status = getattr(resp, "status", 200)
+        raw = resp.read().decode("utf-8", errors="replace")
+        return status, json.loads(raw)
+
+
+def _translate_ru_to_en(text: str, timeout: float = 3.5) -> tuple[str, str]:
+    """Каскадный перевод RU -> EN (Google gtx -> MyMemory) на stdlib + certifi."""
+    clean = str(text or "").strip()
+    if not clean or not _CYRILLIC_RE.search(clean):
+        return clean, "skip"
+
+    ssl_ctx = _create_ssl_context()
+    errors: list[str] = []
+
+    # 1. Основной провайдер: Google Translate API (gtx)
+    try:
+        qs = urllib.parse.urlencode(
+            {"client": "gtx", "sl": "ru", "tl": "en", "dt": "t", "q": clean}
+        )
+        url = f"https://translate.googleapis.com/translate_a/single?{qs}"
+        status, data = _http_get_json(url, timeout=timeout, ssl_ctx=ssl_ctx)
+        if status == 200 and isinstance(data, list) and data and data[0]:
+            joined = html.unescape(
+                "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
+            )
+            if joined and not _CYRILLIC_RE.search(joined):
+                return joined, "gtx"
+            errors.append("gtx: empty or contains cyrillic")
+        else:
+            errors.append(f"gtx: HTTP {status}")
+    except urllib.error.HTTPError as e:
+        errors.append(f"gtx: HTTP {e.code}")
+    except Exception as e:
+        errors.append(f"gtx: {type(e).__name__}: {e}")
+
+    # 2. Резервный провайдер: MyMemory API
+    try:
+        qs = urllib.parse.urlencode({"q": clean, "langpair": "ru|en"})
+        url = f"https://api.mymemory.translated.net/get?{qs}"
+        status, data = _http_get_json(url, timeout=timeout, ssl_ctx=ssl_ctx)
+        if status == 200 and isinstance(data, dict):
+            resp_status = int(data.get("responseStatus", 200) or 200)
+            translated = html.unescape(
+                str((data.get("responseData") or {}).get("translatedText") or "").strip()
+            )
+            if (
+                resp_status == 200
+                and translated
+                and "MYMEMORY WARNING" not in translated.upper()
+                and not _CYRILLIC_RE.search(translated)
+            ):
+                return translated, "mymemory"
+            errors.append(f"mymemory: status={resp_status}")
+        else:
+            errors.append(f"mymemory: HTTP {status}")
+    except urllib.error.HTTPError as e:
+        errors.append(f"mymemory: HTTP {e.code}")
+    except Exception as e:
+        errors.append(f"mymemory: {type(e).__name__}: {e}")
+
+    _log(f"[Translate] Оба провайдера не сработали ({'; '.join(errors)})")
+    return clean, "fallback-orig"
 
 # ---------------------------------------------------------------------------
 # Кроссплатформенный каталог данных и логирования (echo.log, phrases.json)
@@ -1178,37 +1260,6 @@ class AudioEngine:
             inflight_synth: dict[tuple[str, str, str, str], asyncio.Future] = {}
             inflight_trans: dict[str, asyncio.Future] = {}
 
-            trans_session: aiohttp.ClientSession | None = None
-            if translate:
-                trans_ssl_ctx = _create_ssl_context()
-                if is_persistent_loop:
-                    trans_session = self._trans_sessions.get(loop)
-                    if trans_session is None or trans_session.closed:
-                        trans_conn = aiohttp.TCPConnector(
-                            family=socket.AF_INET,
-                            limit=4,
-                            keepalive_timeout=12,
-                            ttl_dns_cache=300,
-                            ssl=trans_ssl_ctx,
-                        )
-                        trans_session = aiohttp.ClientSession(
-                            connector=trans_conn,
-                            timeout=aiohttp.ClientTimeout(total=3.0),
-                        )
-                        self._trans_sessions[loop] = trans_session
-                else:
-                    trans_conn = aiohttp.TCPConnector(
-                        family=socket.AF_INET,
-                        limit=4,
-                        keepalive_timeout=12,
-                        ttl_dns_cache=300,
-                        ssl=trans_ssl_ctx,
-                    )
-                    trans_session = aiohttp.ClientSession(
-                        connector=trans_conn,
-                        timeout=aiohttp.ClientTimeout(total=3.0),
-                    )
-
             async def _translate_chunk(src: str, idx: int) -> str:
                 # 0 мс пропуск, если в тексте нет кириллицы
                 if not _CYRILLIC_RE.search(src):
@@ -1233,79 +1284,30 @@ class AudioEngine:
                 tr_t0 = time.perf_counter()
 
                 try:
-                    candidate = ""
-                    method = "gtx"
-                    params = {"client": "gtx", "sl": "ru", "tl": "en", "dt": "t", "q": src}
-
-                    for tr_attempt in range(2):
-                        if self.session_id != my_session_id:
-                            raise asyncio.CancelledError()
-                        try:
-                            async with trans_session.get(
-                                "https://translate.googleapis.com/translate_a/single",
-                                params=params,
-                            ) as resp:
-                                if resp.status == 200:
-                                    data = await resp.json(content_type=None)
-                                    if data and data[0]:
-                                        joined = "".join(
-                                            seg[0] for seg in data[0] if seg and seg[0]
-                                        ).strip()
-                                        if joined and not _CYRILLIC_RE.search(joined):
-                                            candidate = joined
-                                            break
-                                        if joined:
-                                            _log(
-                                                f"[Translate] Чанк {idx+1}/{len(chunks)} вернул кириллицу "
-                                                f"(попытка {tr_attempt+1}/2): «{joined[:45]}»"
-                                            )
-                                else:
-                                    _log(
-                                        f"[Translate] gtx HTTP {resp.status} для чанка {idx+1} "
-                                        f"(попытка {tr_attempt+1}/2)"
-                                    )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as err:
-                            _log(
-                                f"[Translate] gtx ошибка чанка {idx+1} (попытка {tr_attempt+1}/2): "
-                                f"{type(err).__name__}: {err}"
-                            )
-                        if tr_attempt == 0:
-                            await asyncio.sleep(0.25)
-
-                    # Единственный резервный фолбэк при сбое gtx (например, HTTP 429)
-                    if not candidate and self.session_id == my_session_id:
-                        method = "GoogleTranslator"
-                        def _fallback_gt(txt: str) -> str:
-                            try:
-                                res = GoogleTranslator(source="ru", target="en").translate(txt)
-                                return res.strip() if res and res.strip() else ""
-                            except Exception:
-                                return ""
-
-                        fb = await asyncio.wait_for(
-                            loop.run_in_executor(None, _fallback_gt, src),
-                            timeout=3.0,
-                        )
-                        if fb and not _CYRILLIC_RE.search(fb):
-                            candidate = fb
+                    translated, method = await asyncio.wait_for(
+                        loop.run_in_executor(None, _translate_ru_to_en, src, 3.5),
+                        timeout=8.0,
+                    )
 
                     tr_ms = (time.perf_counter() - tr_t0) * 1000.0
-                    if candidate and not _CYRILLIC_RE.search(candidate):
+                    if (
+                        method in ("gtx", "mymemory")
+                        and translated
+                        and not _CYRILLIC_RE.search(translated)
+                    ):
                         with _CACHE_LOCK:
                             if len(_TRANSLATE_CACHE) >= _TRANSLATE_CACHE_MAX_SIZE:
                                 _TRANSLATE_CACHE.pop(next(iter(_TRANSLATE_CACHE)))
-                            _TRANSLATE_CACHE[src] = candidate
+                            _TRANSLATE_CACHE[src] = translated
                         _log(
                             f"[Translate] Чанк {idx+1}/{len(chunks)} ({method}) за {tr_ms:.0f} мс: "
-                            f"«{src[:35]}» → «{candidate[:60]}»"
+                            f"«{src[:35]}» → «{translated[:60]}»"
                         )
-                        res_text = candidate
+                        res_text = translated
                     else:
                         _log(
-                            f"[Translate] Сбой перевода без кириллицы для чанка {idx+1} за {tr_ms:.0f} мс "
-                            f"(в кэш не сохранено)"
+                            f"[Translate] Сбой перевода для чанка {idx+1} за {tr_ms:.0f} мс "
+                            f"(возврат оригинала, в кэш не сохранено)"
                         )
                         res_text = src
 
@@ -1817,11 +1819,6 @@ class AudioEngine:
                         await connector.force_close()
                     except Exception:
                         pass
-                    if trans_session is not None and not trans_session.closed:
-                        try:
-                            await trans_session.close()
-                        except Exception:
-                            pass
 
                 with self._state_lock:
                     is_current = my_session_id == self._session_id
